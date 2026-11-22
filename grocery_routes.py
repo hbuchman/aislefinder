@@ -18,8 +18,20 @@ from rate_limit import rate_limited
 
 grocery_bp = Blueprint('grocery', __name__)
 
+# Kroger's Products API is queried against a location, so lookups need some
+# store id even when the shopper hasn't chosen one. That fallback is a search
+# location only: aisle numbers and in-aisle positions belong to a specific
+# store, so when the request carries no store_id of its own, every endpoint
+# below suppresses them rather than reporting this store's shelves as if they
+# were the shopper's (see `_requested_store`).
 DEFAULT_STORE_ID = '01400943'
 DEFAULT_STORE_NAME = '4500S Smiths'
+
+
+def _requested_store(data_or_form):
+    """(store_id to search, whether the caller actually picked that store)."""
+    store_id = (data_or_form.get('store_id') or '').strip()
+    return (store_id or DEFAULT_STORE_ID), bool(store_id)
 
 # Every list item costs 1-2 Kroger Products calls against a shared 10,000/day
 # quota, so uploads are bounded before any lookups happen.
@@ -83,8 +95,11 @@ def process_grocery_list():
             return jsonify({'error': f'Lists are limited to {MAX_ITEMS_PER_REQUEST} items (got {item_count})'}), 400
 
         output_format = request.form.get('output_format', 'aisle')
-        store_id = request.form.get('store_id', DEFAULT_STORE_ID)
-        store = request.form.get('store', DEFAULT_STORE_NAME)
+        store_id, store_picked = _requested_store(request.form)
+        store = request.form.get('store') or DEFAULT_STORE_NAME
+        # Aisle numbers only mean something at a chosen store
+        if not store_picked:
+            output_format = 'category'
         print(f"Processing {file.filename}: format={output_format}, store={store} ({store_id})")
 
         processor = GroceryListProcessor(
@@ -134,17 +149,18 @@ def find_item_aisle():
         if not item:
             return jsonify({'error': 'Item name cannot be empty'}), 400
 
-        store_id = data.get('store_id', DEFAULT_STORE_ID)
+        store_id, store_picked = _requested_store(data)
         product = KrogerAPI(store_id).find_product(item)
+        aisle_number = product.aisle_number if store_picked else -1
 
         result = {
             'item': item,
             'found_product': product.found_product,
             'category': product.category,
-            'aisle_number': product.aisle_number,
+            'aisle_number': aisle_number,
         }
-        if product.aisle_number > 0:
-            result['aisle'] = f'Aisle {product.aisle_number}'
+        if aisle_number > 0:
+            result['aisle'] = f'Aisle {aisle_number}'
         elif product.category != 'Not Found':
             result['aisle'] = product.category
         else:
@@ -168,10 +184,13 @@ def item_details():
         if not item:
             return jsonify({'error': 'Item name cannot be empty'}), 400
 
-        store_id = data.get('store_id', DEFAULT_STORE_ID)
+        store_id, store_picked = _requested_store(data)
         results = KrogerAPI(store_id).find_item_details(item)
         if not results:
             return jsonify({'error': 'Item not found in store'}), 404
+        if not store_picked:
+            for result in results:
+                result['location'] = None
 
         return jsonify({'results': results}), 200
 

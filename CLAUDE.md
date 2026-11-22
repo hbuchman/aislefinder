@@ -22,7 +22,7 @@ Item lookups run in parallel (ThreadPoolExecutor); a failed lookup becomes a "No
 ### Flask servers — shared blueprints, two entry points
 
 - **`grocery_routes.py`** (repo root) — blueprint with the grocery endpoints (`/api/process-grocery-list`, `/api/find-stores`, `/api/find-item-aisle`, `/api/item-details`, `/api/photo-to-list`, `/api/health`)
-- **`lists_backend.py`** (repo root) — blueprint for list sync/sharing (DynamoDB + Cognito); returns 503 when unconfigured so the frontend stays local-only
+- **`lists_backend.py`** (repo root) — blueprint for list sync/sharing (DynamoDB + Cognito); returns 503 when unconfigured so the frontend stays local-only. Callers authenticate either with a Cognito token or, for guests, an `X-AF-Device-Key` device key hashed into a `GUEST#…` member id (`require_auth(guests=False)` opts an endpoint out — account deletion and community aisle votes do). Guests only ever upload lists they've actually shared; `/api/account/claim-device` hands a device's shared lists to an account on sign-in
 - **`api_server.py`** — local dev server; registers both blueprints and adds local-only debug routes (`/api/debug-kroger`, `/debug`, `/health`)
 - **`api/index.py`** — Vercel serverless entry point; registers the same blueprints
 
@@ -31,10 +31,19 @@ Route logic must live in the blueprints, never in the entry points, so the two s
 ### React frontend (`src/`)
 
 - `AisleFinder.jsx` — shell: screen routing, theme CSS variables, toasts
-- `screens/` — CurrentList (home), MyLists, History, Shop
-- `components/` — TopBar, bottom sheets (Account/Share/Store), Logo
+- `screens/` — CurrentList (home), Shop, ShopSummary, Chat
+- `components/` — TopBar, bottom sheets (Account/Share/Store/Lists/Aisle/ItemInfo), Logo
 - `listsStore.js` — lists data model + server sync hook; `storage.js` — localStorage with a durable Capacitor Preferences mirror on native
-- `api.js` — backend fetch helpers; `auth.js` — Cognito auth; `listUtils.js` — markdown list helpers
+- `api.js` — backend fetch helpers; `auth.js` — Cognito auth; `deviceIdentity.js` — guest identity for sharing; `listUtils.js` — markdown list helpers
+
+**A list is permanent; there are no trips.** One record per list name, carrying
+its own purchase history (`history`: itemKey → {name, count, lastAt, lastStore}).
+Finishing a shop (`completeList`) folds the checked-off items into that history,
+drops them from `items`, and leaves anything unchecked on the list — it never
+creates an archived copy, so nothing can be "reopened" into a stale list. The
+`status: 'completed'` per-trip records this replaced are migrated into their
+list's history on first load by `migrateTripsToHistory`, which also merges
+same-name duplicates; it's idempotent and keyed off the old `status` field.
 - Backend returns markdown (`## Header\n- item`); the frontend parses and reformats it for display/copy
 
 ## Running
@@ -71,7 +80,11 @@ All credentials come from environment variables (never commit secrets):
 - `ANTHROPIC_API_KEY` — photo capture of grocery lists (`/api/photo-to-list` uses Claude vision); unset means the endpoint returns 503
 - Frontend: `REACT_APP_API_URL`, `REACT_APP_COGNITO_USER_POOL_ID`, `REACT_APP_COGNITO_CLIENT_ID`
 
-The default store is Kroger `01400943` ("4500S Smiths"), defined in `grocery_routes.py`.
+`DEFAULT_STORE_ID` in `grocery_routes.py` (Kroger `01400943`, "4500S Smiths") is
+a *search location only* — Kroger's Products API needs one. When a request
+carries no `store_id` of its own, every endpoint suppresses aisle numbers and
+in-aisle positions (and `/api/process-grocery-list` organizes by category),
+since those belong to a store the shopper didn't pick. See `_requested_store`.
 
 ## Development Notes
 

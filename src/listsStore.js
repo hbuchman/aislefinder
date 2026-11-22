@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { flushSync } from 'react-dom';
-import { fetchLists, pushList, deleteListRemote, putAisleOverride, resolveAisleOverrides, processGroceryList } from './api';
+import { fetchLists, pushList, deleteListRemote, putAisleOverride, resolveAisleOverrides, processGroceryList, claimDeviceLists } from './api';
 import { getAccessToken } from './auth';
+import { guestCredential, hasDeviceKey } from './deviceIdentity';
 import {
   itemsHash,
   itemKey,
@@ -44,7 +45,6 @@ export const newList = (name = 'My Groceries') => {
   return {
     id: uid(),
     name,
-    status: 'active',
     items: [],
     store: null,
     organized: null,        // markdown from the last organize call
@@ -55,11 +55,62 @@ export const newList = (name = 'My Groceries') => {
     customCategoryOrder: null,
     shareCode: null,
     members: [],
+    // Everything ever bought under this name: itemKey -> { name, count,
+    // lastAt, lastStore }. A list is a permanent, named thing, so its
+    // shopping history lives on the list itself — there are no per-trip
+    // records (see migrateTripsToHistory).
+    history: {},
     createdAt: now,
     updatedAt: now,
-    completedAt: null,
+    lastShoppedAt: null,
   };
 };
+
+// Fold one purchase of `name` into a history map, in place.
+const recordPurchase = (history, name, at, storeName) => {
+  const key = itemKey(name);
+  if (!key) return history;
+  const existing = history[key];
+  const isNewer = !existing || (at || '') > (existing.lastAt || '');
+  history[key] = {
+    name,
+    count: (existing ? existing.count : 0) + 1,
+    lastAt: isNewer ? at : existing.lastAt,
+    lastStore: isNewer ? storeName : existing.lastStore,
+  };
+  return history;
+};
+
+// Union of two history maps: the most recent purchase wins for when/where,
+// and counts take the higher of the two rather than summing — two devices
+// that have both folded the same trip would otherwise double-count it every
+// time they sync.
+export const mergeHistories = (a = {}, b = {}) => {
+  const out = { ...a };
+  Object.entries(b).forEach(([key, entry]) => {
+    const existing = out[key];
+    if (!existing) { out[key] = entry; return; }
+    const newer = (entry.lastAt || '') > (existing.lastAt || '') ? entry : existing;
+    out[key] = {
+      name: newer.name || existing.name,
+      count: Math.max(existing.count || 0, entry.count || 0),
+      lastAt: newer.lastAt,
+      lastStore: newer.lastStore,
+    };
+  });
+  return out;
+};
+
+// A list is on the server only once it's actually shared. Signed-in users sync
+// everything; a guest gets a server-side identity the moment they create or
+// join a share code (see deviceIdentity.js) and only these lists leave the
+// device, so guest sharing never turns into "every install uploads its lists".
+export const isSharedList = (list) =>
+  !!(list && (list.shareCode || (list.members && list.members.length > 1)));
+
+// The "Bought before" rows for a list: its history, most bought first.
+export const listHistoryItems = (list) =>
+  Object.values((list && list.history) || {}).sort((a, b) => (b.count || 0) - (a.count || 0));
 
 export const newItem = (name, addedBy = null, fromList = null) => ({
   id: uid(),
@@ -91,52 +142,107 @@ const migrateLegacyState = () => {
   return list;
 };
 
-// Repair pass for lists that predate the one-active-list-per-name invariant
-// (or slipped past it via a sync race): for any name shared by more than one
-// active list, keep the most recently updated as the survivor, fold the
-// others' items into it, and archive the others into history instead of
-// letting them sit invisibly duplicated behind the name in "Your Lists".
-// Idempotent — a no-op once there's nothing to merge.
-const dedupeActiveListsByName = (lists) => {
-  const byName = new Map();
-  lists.forEach((l) => {
-    if (l.status !== 'active') return;
-    const key = l.name.trim().toLowerCase();
-    if (!byName.has(key)) byName.set(key, []);
-    byName.get(key).push(l);
-  });
-
-  const touchedIds = [];
-  let result = lists;
-  byName.forEach((group) => {
-    if (group.length < 2) return;
-    const [keeper, ...dupes] = [...group].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-    let keeperItems = keeper.items;
-    dupes.forEach((dup) => {
-      const existingNames = new Set(keeperItems.map((it) => it.name));
-      keeperItems = [...keeperItems, ...dup.items.filter((it) => !existingNames.has(it.name))];
-    });
-    const now = new Date().toISOString();
-    const dupIds = new Set(dupes.map((d) => d.id));
-    result = result.map((l) => {
-      if (l.id === keeper.id) return { ...l, items: keeperItems, updatedAt: now };
-      if (dupIds.has(l.id)) return { ...l, status: 'completed', completedAt: l.updatedAt || now };
-      return l;
-    });
-    touchedIds.push(keeper.id, ...dupes.map((d) => d.id));
-  });
-
-  if (touchedIds.length > 0) {
-    const dirty = new Set(loadState('dirtyListIds', []));
-    touchedIds.forEach((id) => dirty.add(id));
-    saveState('dirtyListIds', [...dirty]);
+// One-time migration off the per-trip model. A name used to map to one active
+// list plus a `status: 'completed'` record for every shopping trip under it,
+// which is why finishing a shop could leave a name with no active list and
+// tapping it in "Your Lists" reopened an old trip, items and check marks and
+// all. Now a name is one permanent list that carries its own purchase history:
+// every completed trip is folded into its list's `history` and dropped, and
+// same-name duplicates left behind by that model are merged into one.
+//
+// Returns { lists, touchedIds, droppedIds } — droppedIds are records the
+// server may still hold, so the caller queues deletes for them. Idempotent: a
+// no-op once no record carries a `status` field.
+const migrateTripsToHistory = (saved) => {
+  if (!saved.some((l) => l.status !== undefined)) {
+    return { lists: saved, touchedIds: [], droppedIds: [] };
   }
-  return result;
+
+  const nameKey = (l) => (l.name || '').trim().toLowerCase();
+  const groups = new Map(); // nameKey -> { keeper, folded: [] }
+  const order = [];
+  saved.forEach((l) => {
+    const key = nameKey(l);
+    if (!groups.has(key)) { groups.set(key, { keeper: null, folded: [] }); order.push(key); }
+    const group = groups.get(key);
+    if (l.status === 'completed') { group.folded.push(l); return; }
+    // Of several same-name active lists, the most recently updated survives
+    if (!group.keeper || (l.updatedAt || '') > (group.keeper.updatedAt || '')) {
+      if (group.keeper) group.folded.push(group.keeper);
+      group.keeper = l;
+    } else {
+      group.folded.push(l);
+    }
+  });
+
+  const lists = [];
+  const touchedIds = [];
+  const droppedIds = [];
+  order.forEach((key) => {
+    const { keeper, folded } = groups.get(key);
+    const newestFirst = [...folded].sort((a, b) => (
+      (b.completedAt || b.updatedAt || '').localeCompare(a.completedAt || a.updatedAt || '')
+    ));
+    // A name whose only records are finished trips still becomes a real list —
+    // that's the whole point: the name survives, the trips don't.
+    const base = keeper || {
+      ...newList(newestFirst[0].name),
+      store: newestFirst[0].store || null,
+      formatPreference: newestFirst[0].formatPreference || null,
+    };
+
+    let history = { ...(base.history || {}) };
+    let items = base.items || [];
+    let lastShoppedAt = base.lastShoppedAt || null;
+
+    newestFirst.forEach((old) => {
+      const at = old.completedAt || old.updatedAt || null;
+      if (old.status === 'completed') {
+        const storeName = old.store ? old.store.name : null;
+        (old.items || []).forEach((it) => recordPurchase(history, it.name, at, storeName));
+        if (!lastShoppedAt || (at || '') > lastShoppedAt) lastShoppedAt = at;
+      } else {
+        // A duplicate active list: its items join the survivor's
+        const onList = new Set(items.map((it) => it.name));
+        items = [...items, ...(old.items || []).filter((it) => !onList.has(it.name))];
+      }
+      history = mergeHistories(history, old.history || {});
+      droppedIds.push(old.id);
+    });
+
+    const migrated = { ...base, items, history, lastShoppedAt };
+    delete migrated.status;
+    delete migrated.completedAt;
+    lists.push(migrated);
+    touchedIds.push(migrated.id);
+  });
+
+  return { lists, touchedIds, droppedIds };
+};
+
+// Add ids to one of the persisted sync queues.
+const queueIds = (stateKey, ids) => {
+  if (ids.length === 0) return;
+  const queued = new Set(loadState(stateKey, []));
+  ids.forEach((id) => queued.add(id));
+  saveState(stateKey, [...queued]);
 };
 
 const initialLists = () => {
   const saved = loadState('lists', null);
-  if (saved && saved.length > 0) return dedupeActiveListsByName(saved);
+  if (saved && saved.length > 0) {
+    const { lists, touchedIds, droppedIds } = migrateTripsToHistory(saved);
+    queueIds('dirtyListIds', touchedIds);
+    if (droppedIds.length > 0) {
+      // The dropped trips still exist server-side; queue the deletes so a pull
+      // can't bring them back, and so other devices see them go too.
+      queueIds('dirtyDeleteIds', droppedIds);
+      const dirty = new Set(loadState('dirtyListIds', []));
+      droppedIds.forEach((id) => dirty.delete(id));
+      saveState('dirtyListIds', [...dirty]);
+    }
+    return lists;
+  }
   const migrated = migrateLegacyState();
   return [migrated || newList()];
 };
@@ -150,10 +256,10 @@ export const daysAgoLabel = (iso) => {
 };
 
 // Plain-text grounding for the chat assistant: the current list plus the most
-// recent purchase of each item across completed trips. Built client-side
+// recent purchase of each item across every list's history. Built client-side
 // since list/history data lives on-device (localStorage), not queryable from
 // the backend — see lists_backend.py's docstring.
-export const buildChatContext = (currentList, completedLists) => {
+export const buildChatContext = (currentList, lists = []) => {
   const parts = [];
 
   if (currentList && currentList.items.length > 0) {
@@ -162,62 +268,25 @@ export const buildChatContext = (currentList, completedLists) => {
     parts.push('The current list is empty.');
   }
 
-  // Most recent purchase of each item, newest trip first
+  // Most recent purchase of each item across all lists
   const lastSeen = new Map();
-  completedLists.forEach((list) => {
-    list.items.forEach((it) => {
-      if (!lastSeen.has(it.name)) {
-        lastSeen.set(it.name, { completedAt: list.completedAt, storeName: list.store ? list.store.name : null });
-      }
+  lists.forEach((list) => {
+    Object.values(list.history || {}).forEach((entry) => {
+      const key = itemKey(entry.name);
+      const existing = lastSeen.get(key);
+      if (!existing || (entry.lastAt || '') > (existing.lastAt || '')) lastSeen.set(key, entry);
     });
   });
 
   if (lastSeen.size > 0) {
-    const lines = [...lastSeen.entries()]
-      .sort((a, b) => (b[1].completedAt || '').localeCompare(a[1].completedAt || ''))
+    const lines = [...lastSeen.values()]
+      .sort((a, b) => (b.lastAt || '').localeCompare(a.lastAt || ''))
       .slice(0, 40)
-      .map(([name, info]) => `- ${name} — ${daysAgoLabel(info.completedAt)}${info.storeName ? ` at ${info.storeName}` : ''}`);
+      .map((entry) => `- ${entry.name} — ${daysAgoLabel(entry.lastAt)}${entry.lastStore ? ` at ${entry.lastStore}` : ''}`);
     parts.push(`Recent purchases (most recent first):\n${lines.join('\n')}`);
   }
 
   return parts.join('\n\n');
-};
-
-// Per-item purchase history, grouped by list name — how many times each item
-// was bought under that name and when it was last seen. Drives the "Bought
-// before" section on the current list screen.
-export const groupPurchaseHistory = (completedLists) => {
-  const groups = new Map(); // list name -> { name, trips, lastAt, itemsByKey }
-  completedLists.forEach((list) => {
-    let group = groups.get(list.name);
-    if (!group) {
-      group = { name: list.name, trips: 0, lastAt: null, itemsByKey: new Map() };
-      groups.set(list.name, group);
-    }
-    group.trips += 1;
-    if (!group.lastAt || (list.completedAt || '') > group.lastAt) group.lastAt = list.completedAt;
-    list.items.forEach((it) => {
-      const key = itemKey(it.name);
-      const existing = group.itemsByKey.get(key);
-      if (!existing) {
-        group.itemsByKey.set(key, {
-          name: it.name,
-          count: 1,
-          lastAt: list.completedAt,
-          lastStore: list.store ? list.store.name : null,
-        });
-      } else {
-        existing.count += 1;
-        if ((list.completedAt || '') > (existing.lastAt || '')) {
-          existing.lastAt = list.completedAt;
-          existing.lastStore = list.store ? list.store.name : null;
-        }
-      }
-    });
-  });
-  return [...groups.values()]
-    .map((g) => ({ name: g.name, trips: g.trips, lastAt: g.lastAt, items: [...g.itemsByKey.values()] }))
-    .sort((a, b) => (b.lastAt || '').localeCompare(a.lastAt || ''));
 };
 
 // Main store hook. `user` is the auth user (null in guest mode); when signed
@@ -257,6 +326,8 @@ export const useLists = (user) => {
   const overridePushBackoff = useRef(makeBackoff());
   const deletePushBackoff = useRef(makeBackoff());
   const pushTimer = useRef(null);
+  // One claim attempt per session (see the sign-in pull effect below)
+  const claimedDevice = useRef(false);
 
   useEffect(() => { saveState('lists', lists); }, [lists]);
   useEffect(() => { saveState('currentListId', currentListId); }, [currentListId]);
@@ -265,36 +336,12 @@ export const useLists = (user) => {
   useEffect(() => { saveState('categoryOrders', categoryOrders); }, [categoryOrders]);
   useEffect(() => { saveState('hiddenFrequentItems', hiddenFrequentItems); }, [hiddenFrequentItems]);
 
-  const activeLists = useMemo(() => lists.filter((l) => l.status === 'active'), [lists]);
-  const completedLists = useMemo(
-    () => lists
-      .filter((l) => l.status === 'completed')
-      .sort((a, b) => (b.completedAt || '').localeCompare(a.completedAt || '')),
-    [lists]
-  );
-
   const currentList = useMemo(() => {
-    const found = lists.find((l) => l.id === currentListId && l.status === 'active');
-    return found || activeLists[0] || null;
-  }, [lists, currentListId, activeLists]);
+    const found = lists.find((l) => l.id === currentListId);
+    return found || lists[0] || null;
+  }, [lists, currentListId]);
 
-  // One row per unique list name for the "Your Lists" sheet — an active list
-  // stands in for its name when one exists (tapping it just switches to it),
-  // otherwise the most recently completed trip under that name represents it
-  // (tapping it reopens that trip). No per-trip detail here; that lives in
-  // the "Bought before" section on the current list screen.
-  const listGroups = useMemo(() => {
-    const groups = new Map();
-    activeLists.forEach((list) => {
-      if (!groups.has(list.name)) groups.set(list.name, { name: list.name, list, isActive: true });
-    });
-    completedLists.forEach((list) => {
-      if (!groups.has(list.name)) groups.set(list.name, { name: list.name, list, isActive: false });
-    });
-    return [...groups.values()];
-  }, [activeLists, completedLists]);
-
-  // Make sure currentListId always points at a real active list
+  // Make sure currentListId always points at a list that still exists
   useEffect(() => {
     if (currentList && currentList.id !== currentListId) setCurrentListId(currentList.id);
   }, [currentList, currentListId]);
@@ -303,6 +350,20 @@ export const useLists = (user) => {
     dirtyIds.current.add(id);
     saveState('dirtyListIds', [...dirtyIds.current]);
   }, []);
+
+  // ---- sync identity ----
+
+  // What the sync calls authenticate with: a Cognito access token when signed
+  // in, this device's guest key when not. Null means there's nothing to sync
+  // with — a guest who has never shared has no server-side identity at all.
+  const syncCredential = useCallback(async () => {
+    if (user) return (await getAccessToken()) || null;
+    return hasDeviceKey() ? guestCredential() : null;
+  }, [user]);
+
+  // Whether this install has any reason to talk to the backend at all.
+  const sharesAnyList = useMemo(() => lists.some(isSharedList), [lists]);
+  const syncActive = !!user || (sharesAnyList && hasDeviceKey());
 
   // ---- mutations ----
 
@@ -567,91 +628,70 @@ export const useLists = (user) => {
   }, [markDirty]);
 
   const deleteList = useCallback(async (id) => {
+    const target = lists.find((l) => l.id === id);
     setLists((prev) => prev.filter((l) => l.id !== id));
     dirtyIds.current.delete(id);
     saveState('dirtyListIds', [...dirtyIds.current]);
+    // A guest's unshared lists were never on the server, so there's nothing to
+    // delete there — and queueing one would keep the queue alive forever.
+    if (!user && !isSharedList(target)) return;
     dirtyDeleteIds.current.add(id);
     saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
-    if (user && isOnline()) {
-      const token = await getAccessToken();
-      if (token) {
-        deleteListRemote(token, id).then(() => {
-          dirtyDeleteIds.current.delete(id);
-          saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
-        }).catch(() => {});
-      }
-    }
-  }, [user]);
+    if (!isOnline()) return;
+    const credential = await syncCredential();
+    if (!credential) return;
+    deleteListRemote(credential, id).then(() => {
+      dirtyDeleteIds.current.delete(id);
+      saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
+    }).catch(() => {});
+  }, [user, lists, syncCredential]);
 
-  // Archive a finished shop into history and start a fresh current list.
-  // Items still unchecked when the shopper finishes early (rather than
-  // checking off every item) ride along into a new active list instead of
-  // being archived as "bought" — only checked items become history.
+  // Finish a shop: everything checked off is folded into this list's purchase
+  // history and comes off the list; anything left unchecked stays on it for
+  // next time. The list itself persists — there are no trip records to archive
+  // and nothing to reopen, so a name can never end up represented by a frozen
+  // copy of an old shop (see migrateTripsToHistory).
   const completeList = useCallback((id) => {
     const now = new Date().toISOString();
-    let replacement = null;
-    setLists((prev) => {
-      const target = prev.find((l) => l.id === id);
-      if (!target) return prev;
+    setLists((prev) => prev.map((l) => {
+      if (l.id !== id) return l;
       const checkedNames = new Set(
-        Object.entries(target.checkedItems || {})
+        Object.entries(l.checkedItems || {})
           .filter(([, checked]) => checked)
           .map(([key]) => key.slice(key.indexOf('::') + 2))
       );
-      const uncheckedItems = target.items.filter((it) => !checkedNames.has(it.name));
-      const completed = {
-        ...target,
-        items: target.items.filter((it) => checkedNames.has(it.name)),
-        status: 'completed',
-        completedAt: now,
+      const bought = l.items.filter((it) => checkedNames.has(it.name));
+      const base = {
+        ...l,
+        checkedItems: {},
+        collapsedGroups: {},
+        lastShoppedAt: now,
         updatedAt: now,
       };
-      let updated = prev.map((l) => (l.id === id ? completed : l));
-      if (uncheckedItems.length > 0) {
-        const existingActive = updated.find((l) => l.status === 'active' && l.name === target.name);
-        if (existingActive) {
-          const existingNames = new Set(existingActive.items.map((it) => it.name));
-          const merged = [...uncheckedItems.filter((it) => !existingNames.has(it.name)), ...existingActive.items];
-          updated = updated.map((l) => (l.id === existingActive.id ? { ...l, items: merged, updatedAt: now } : l));
-          replacement = updated.find((l) => l.id === existingActive.id);
-        } else {
-          replacement = newList(target.name);
-          replacement.items = uncheckedItems;
-          replacement.store = target.store;
-          replacement.formatPreference = target.formatPreference;
-          updated = [replacement, ...updated];
-        }
-      } else {
-        const stillActive = updated.filter((l) => l.status === 'active');
-        if (stillActive.length === 0) {
-          replacement = newList(target.name);
-          replacement.store = target.store;
-          replacement.formatPreference = target.formatPreference;
-          updated = [replacement, ...updated];
-        }
-      }
-      return updated;
-    });
+      if (bought.length === 0) return base;
+      const history = { ...(l.history || {}) };
+      const storeName = l.store ? l.store.name : null;
+      bought.forEach((it) => recordPurchase(history, it.name, now, storeName));
+      return {
+        ...base,
+        items: l.items.filter((it) => !checkedNames.has(it.name)),
+        history,
+        // The item set changed, so the organized markdown no longer describes it
+        organized: null,
+        organizedBy: null,
+        organizedForHash: null,
+        organizedOffline: false,
+      };
+    }));
     markDirty(id);
-    if (replacement) {
-      markDirty(replacement.id);
-      setCurrentListId(replacement.id);
-    }
   }, [markDirty]);
-
-  // Undo a completion — a past trip goes back to being an active list you
-  // can pick up and keep shopping, rather than a frozen history entry.
-  const reopenList = useCallback((id) => {
-    updateList(id, { status: 'active', completedAt: null });
-    setCurrentListId(id);
-  }, [updateList]);
 
   const adoptRemoteList = useCallback((remote) => {
     setLists((prev) => {
-      // Don't let a joined list silently double up a name you already have
-      // active — the "Your Lists" view only shows one list per name.
+      // Don't let a joined list silently double up a name you already have —
+      // one list per name is the whole invariant "Your Lists" rests on.
       const collides = prev.some((l) => (
-        l.status === 'active' && l.id !== remote.id && l.name.trim().toLowerCase() === remote.name.trim().toLowerCase()
+        l.id !== remote.id && l.name.trim().toLowerCase() === remote.name.trim().toLowerCase()
       ));
       const incoming = collides ? { ...remote, name: `${remote.name} (shared)` } : remote;
       return [incoming, ...prev.filter((l) => l.id !== incoming.id)];
@@ -664,8 +704,8 @@ export const useLists = (user) => {
   const frequentItems = useMemo(() => {
     if (!currentList) return [];
     const counts = {};
-    completedLists.forEach((l) => l.items.forEach((it) => {
-      counts[it.name] = (counts[it.name] || 0) + 1;
+    lists.forEach((l) => Object.values(l.history || {}).forEach((entry) => {
+      counts[entry.name] = (counts[entry.name] || 0) + (entry.count || 0);
     }));
     const onList = new Set(currentList.items.map((it) => it.name));
     const hidden = new Set(hiddenFrequentItems);
@@ -674,7 +714,7 @@ export const useLists = (user) => {
       .sort((a, b) => b[1] - a[1])
       .slice(0, 3)
       .map(([name]) => name);
-  }, [completedLists, currentList, hiddenFrequentItems]);
+  }, [lists, currentList, hiddenFrequentItems]);
 
   // Dismiss an item from "You often buy" suggestions going forward.
   const hideFrequentItem = useCallback((name) => {
@@ -682,33 +722,44 @@ export const useLists = (user) => {
     setHiddenFrequentItems((prev) => (prev.includes(key) ? prev : [...prev, key]));
   }, []);
 
-  const purchaseHistory = useMemo(() => groupPurchaseHistory(completedLists), [completedLists]);
+  // The "Bought before" rows for the list being shown.
+  const currentHistory = useMemo(() => listHistoryItems(currentList), [currentList]);
 
-  // Remove one item from a list's purchase history — strips it out of every
-  // completed trip filed under that list name, rather than the "Clear
-  // history" trash icon's whole-group wipe.
-  const deleteHistoryItem = useCallback((listName, itemName) => {
+  // Forget one item from a list's purchase history, rather than the "Clear
+  // history" trash icon's whole-list wipe.
+  const deleteHistoryItem = useCallback((listId, itemName) => {
     const key = itemKey(itemName);
-    lists.forEach((l) => {
-      if (l.status !== 'completed' || l.name !== listName) return;
-      if (!l.items.some((it) => itemKey(it.name) === key)) return;
-      updateList(l.id, { items: l.items.filter((it) => itemKey(it.name) !== key) });
+    updateList(listId, (l) => {
+      if (!l.history || !(key in l.history)) return {};
+      const history = { ...l.history };
+      delete history[key];
+      return { history };
     });
-  }, [lists, updateList]);
+  }, [updateList]);
 
-  // ---- server sync (signed-in only) ----
+  const clearHistory = useCallback((listId) => {
+    updateList(listId, { history: {} });
+  }, [updateList]);
+
+  // ---- server sync ----
 
   const pushDirty = useCallback(async () => {
-    if (!user || dirtyIds.current.size === 0 || !isOnline() || !backoffReady(pushBackoff.current)) return;
-    const token = await getAccessToken();
-    if (!token) return;
+    if (dirtyIds.current.size === 0 || !isOnline() || !backoffReady(pushBackoff.current)) return;
+    const credential = await syncCredential();
+    if (!credential) return;
     const current = loadState('lists', []);
     let failed = false;
     for (const id of [...dirtyIds.current]) {
       const list = current.find((l) => l.id === id);
       if (!list) { dirtyIds.current.delete(id); continue; }
+      // A delete queued (or in flight) for this id wins: pushing it here would
+      // re-create the record server-side after the DELETE lands, and the next
+      // pull would bring the list back.
+      if (dirtyDeleteIds.current.has(id)) { dirtyIds.current.delete(id); continue; }
+      // A guest's unshared lists stay on the device
+      if (!user && !isSharedList(list)) { dirtyIds.current.delete(id); continue; }
       try {
-        const saved = await pushList(token, list);
+        const saved = await pushList(credential, list);
         dirtyIds.current.delete(id);
         if (saved && saved.members) {
           setLists((prev) => prev.map((l) => (
@@ -719,7 +770,7 @@ export const useLists = (user) => {
     }
     saveState('dirtyListIds', [...dirtyIds.current]);
     if (failed) backoffRecordFailure(pushBackoff.current); else backoffRecordSuccess(pushBackoff.current);
-  }, [user]);
+  }, [user, syncCredential]);
 
   // Flush aisle/category overrides set while offline (or whose push failed).
   // Mirrors pushDirty's shape: only drop a key from the queue once the push
@@ -752,38 +803,49 @@ export const useLists = (user) => {
   // Flush list deletes made offline (or whose push failed) — same shape as
   // pushDirty/pushDirtyOverrides.
   const pushDirtyDeletes = useCallback(async () => {
-    if (!user || dirtyDeleteIds.current.size === 0 || !isOnline() || !backoffReady(deletePushBackoff.current)) return;
-    const token = await getAccessToken();
-    if (!token) return;
+    if (dirtyDeleteIds.current.size === 0 || !isOnline() || !backoffReady(deletePushBackoff.current)) return;
+    const credential = await syncCredential();
+    if (!credential) return;
     let failed = false;
     for (const id of [...dirtyDeleteIds.current]) {
       try {
-        await deleteListRemote(token, id);
+        await deleteListRemote(credential, id);
         dirtyDeleteIds.current.delete(id);
       } catch { failed = true; /* stays dirty; retried next cycle */ }
     }
     saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
     if (failed) backoffRecordFailure(deletePushBackoff.current); else backoffRecordSuccess(deletePushBackoff.current);
-  }, [user]);
+  }, [syncCredential]);
 
   const pullRemote = useCallback(async () => {
-    if (!user || !isOnline()) return;
-    const token = await getAccessToken();
-    if (!token) return;
+    if (!isOnline()) return;
+    const credential = await syncCredential();
+    if (!credential) return;
     let remote;
     try {
-      remote = await fetchLists(token);
+      remote = await fetchLists(credential);
     } catch { return; }
     if (!remote) return; // sync not configured server-side
+    const queuedDeletes = [];
     setLists((prev) => {
       const byId = new Map(prev.map((l) => [l.id, l]));
       remote.forEach((r) => {
         if (dirtyDeleteIds.current.has(r.id)) return; // delete not yet confirmed — don't resurrect it
+        if (r.status === 'completed') {
+          // A per-trip record from a device that hasn't migrated yet. It'll
+          // push its list's folded history soon enough; meanwhile don't let the
+          // trip reappear as a list here.
+          queuedDeletes.push(r.id);
+          return;
+        }
         const local = byId.get(r.id);
         if (!local) {
           byId.set(r.id, r);
         } else if (!dirtyIds.current.has(r.id) && (r.updatedAt || '') > (local.updatedAt || '')) {
-          byId.set(r.id, r);
+          // Purchase history is additive and each device folds its own shops
+          // into it, so merge the two maps rather than letting the newer
+          // record's copy win outright.
+          byId.set(r.id, { ...r, history: mergeHistories(local.history, r.history) });
         }
       });
       return [...byId.values()];
@@ -791,30 +853,46 @@ export const useLists = (user) => {
     // Anything local the server has never seen gets pushed on the next cycle
     const remoteIds = new Set(remote.map((r) => r.id));
     loadState('lists', []).forEach((l) => {
-      if (!remoteIds.has(l.id)) dirtyIds.current.add(l.id);
+      if (remoteIds.has(l.id)) return;
+      if (!user && !isSharedList(l)) return; // a guest's own lists aren't the server's business
+      dirtyIds.current.add(l.id);
     });
     saveState('dirtyListIds', [...dirtyIds.current]);
-  }, [user]);
+    if (queuedDeletes.length > 0) {
+      queuedDeletes.forEach((id) => dirtyDeleteIds.current.add(id));
+      saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
+    }
+  }, [user, syncCredential]);
 
   // Debounced push after any mutation
   useEffect(() => {
-    if (!user) return;
+    if (!syncActive) return;
     clearTimeout(pushTimer.current);
     pushTimer.current = setTimeout(() => { pushDirty(); pushDirtyOverrides(); pushDirtyDeletes(); }, 1500);
     return () => clearTimeout(pushTimer.current);
-  }, [lists, aisleOverrides, user, pushDirty, pushDirtyOverrides, pushDirtyDeletes]);
+  }, [lists, aisleOverrides, syncActive, pushDirty, pushDirtyOverrides, pushDirtyDeletes]);
 
   // When connectivity returns, flush edits queued while offline, then pull
   useEffect(() => {
-    if (!user) return;
+    if (!syncActive) return;
     return onNetworkChange((connected) => {
       if (connected) Promise.all([pushDirty(), pushDirtyOverrides(), pushDirtyDeletes()]).then(pullRemote);
     });
-  }, [user, pushDirty, pushDirtyOverrides, pushDirtyDeletes, pullRemote]);
+  }, [syncActive, pushDirty, pushDirtyOverrides, pushDirtyDeletes, pullRemote]);
 
   // Pull on sign-in and every 15s while the tab is visible
   useEffect(() => {
-    if (!user) return;
+    if (!syncActive) return;
+    // Signing in on a device that shared lists as a guest: hand those lists to
+    // the new account before the first pull, or they'd vanish from this device
+    // (their membership rows are filed under the guest identity).
+    if (user && hasDeviceKey() && !claimedDevice.current) {
+      claimedDevice.current = true;
+      getAccessToken()
+        .then((token) => (token ? claimDeviceLists(token, guestCredential()) : null))
+        .catch(() => {})
+        .finally(() => { pullRemote(); });
+    }
     pullRemote();
     const interval = setInterval(() => {
       if (document.visibilityState === 'visible') pullRemote();
@@ -825,13 +903,10 @@ export const useLists = (user) => {
       clearInterval(interval);
       window.removeEventListener('focus', onFocus);
     };
-  }, [user, pullRemote]);
+  }, [user, syncActive, pullRemote]);
 
   return {
     lists,
-    activeLists,
-    completedLists,
-    listGroups,
     currentList,
     setCurrentListId,
     updateList,
@@ -841,12 +916,12 @@ export const useLists = (user) => {
     createList,
     deleteList,
     completeList,
-    reopenList,
     adoptRemoteList,
     frequentItems,
     hideFrequentItem,
-    purchaseHistory,
+    currentHistory,
     deleteHistoryItem,
+    clearHistory,
     pullRemote,
     aisleOverrides,
     setAisleOverride,
@@ -857,5 +932,6 @@ export const useLists = (user) => {
     organizeList,
     categoryOrders,
     recordCategoryOrder,
+    syncCredential,
   };
 };

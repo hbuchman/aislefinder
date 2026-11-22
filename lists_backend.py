@@ -5,6 +5,9 @@ When AISLEFINDER_TABLE is not configured, every endpoint returns 503 and the
 frontend silently stays in local-only mode, so this is safe to ship before
 running infra/setup-aws.sh.
 
+Identities are either a Cognito `sub` (signed in) or `GUEST#<sha256 of the
+device key>` for a guest sharing from one device — see require_auth.
+
 Storage layout (single DynamoDB table, on-demand billing):
   - List record:  pk=LIST#<id>, sk=META
       data (S, full list JSON), owner_sub, members (M: sub -> display name),
@@ -17,9 +20,11 @@ on Vercel, so credentials may also be provided as AF_AWS_ACCESS_KEY_ID /
 AF_AWS_SECRET_ACCESS_KEY.
 """
 
+import hashlib
 import json
 import os
 import random
+import re
 import string
 import time
 from functools import wraps
@@ -48,6 +53,17 @@ _TOKEN_CACHE_TTL = 300
 
 # Share codes avoid ambiguous characters (0/O, 1/I/L)
 _CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+
+# Guest identities. Sharing a list needs an identity on both ends, but not
+# necessarily an account: a guest's identity is a 128-bit random device key the
+# app generates once and keeps in durable device storage, sent as
+# X-AF-Device-Key. It is a bearer secret — whoever holds it *is* that guest —
+# so only its SHA-256 digest is ever stored, and the key itself is never
+# logged. A guest can own, share and join lists; what they cannot do is vote on
+# community aisle placements or delete an account, since a throwaway device key
+# costs nothing to mint (see require_auth's `guests` flag).
+_DEVICE_KEY_RE = re.compile(r'^[0-9a-f]{32,64}$')
+_GUEST_NAME_MAX = 24
 
 # DynamoDB items cap at 400 KB; leave headroom for the server-owned fields
 MAX_LIST_BYTES = 256 * 1024
@@ -106,24 +122,50 @@ def _user_from_token(token):
     return sub, email
 
 
-def require_auth(f):
+def _guest_identity(key, name):
+    """(member sub, display name) for a device key, or (None, None) if malformed."""
+    if not _DEVICE_KEY_RE.match(key or ''):
+        return None, None
+    digest = hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]
+    return f'GUEST#{digest}', ((name or '').strip()[:_GUEST_NAME_MAX] or 'Guest')
+
+
+def require_auth(f=None, *, guests=True):
+    """Authenticate as a signed-in user, or (unless guests=False) as a guest
+    device key. Sets request.user_sub / user_name / is_guest."""
+    if f is None:
+        return lambda view: require_auth(view, guests=guests)
+
     @wraps(f)
     def wrapper(*args, **kwargs):
         if not sync_enabled():
             return jsonify({'error': 'List sync is not configured'}), 503
         auth_header = request.headers.get('Authorization', '')
-        if not auth_header.startswith('Bearer '):
+        device_key = request.headers.get('X-AF-Device-Key', '')
+        if auth_header.startswith('Bearer '):
+            token = auth_header[len('Bearer '):].strip()
+            try:
+                sub, email = _user_from_token(token)
+            except ClientError:
+                return jsonify({'error': 'Invalid or expired token'}), 401
+            if not sub:
+                return jsonify({'error': 'Invalid token'}), 401
+            request.user_sub = sub
+            request.user_email = email
+            request.user_name = email.split('@')[0] if email else 'someone'
+            request.is_guest = False
+        elif guests and device_key:
+            sub, name = _guest_identity(device_key, request.headers.get('X-AF-Device-Name'))
+            if not sub:
+                return jsonify({'error': 'Invalid device key'}), 401
+            request.user_sub = sub
+            request.user_email = ''
+            request.user_name = name
+            request.is_guest = True
+        elif device_key:
+            return jsonify({'error': 'This needs a free account'}), 403
+        else:
             return jsonify({'error': 'Missing access token'}), 401
-        token = auth_header[len('Bearer '):].strip()
-        try:
-            sub, email = _user_from_token(token)
-        except ClientError:
-            return jsonify({'error': 'Invalid or expired token'}), 401
-        if not sub:
-            return jsonify({'error': 'Invalid token'}), 401
-        request.user_sub = sub
-        request.user_email = email
-        request.user_name = email.split('@')[0] if email else 'someone'
         return f(*args, **kwargs)
     return wrapper
 
@@ -252,6 +294,7 @@ def get_lists():
 
 
 @lists_bp.route('/api/lists/<list_id>', methods=['PUT'])
+@rate_limited(max_requests=120, bucket='lists')
 @require_auth
 def put_list(list_id):
     try:
@@ -363,7 +406,7 @@ def share_list(list_id):
 
 
 @lists_bp.route('/api/account', methods=['DELETE'])
-@require_auth
+@require_auth(guests=False)
 def delete_account():
     """Self-serve account deletion: removes every trace of the user, then the
     Cognito user itself (via their own access token, so no admin API needed)."""
@@ -403,6 +446,58 @@ def delete_account():
     except Exception as e:
         print(f"Error deleting account: {e}")
         return jsonify({'error': 'Failed to delete account'}), 500
+
+
+@lists_bp.route('/api/account/claim-device', methods=['POST'])
+@rate_limited
+@require_auth(guests=False)
+def claim_device():
+    """Hand a guest device's lists to the account that just signed in on it.
+
+    Without this, signing up would silently cut the device off from any list it
+    shared or joined as a guest: the membership rows are filed under the
+    device's GUEST# sub, not the new user's.
+    """
+    try:
+        guest_sub, _ = _guest_identity(request.headers.get('X-AF-Device-Key'), None)
+        if not guest_sub:
+            return jsonify({'error': 'A device key is required'}), 400
+        if guest_sub == request.user_sub:
+            return jsonify({'claimed': []}), 200
+
+        table = _table()
+        response = table.query(
+            KeyConditionExpression='pk = :pk AND begins_with(sk, :sk)',
+            ExpressionAttributeValues={':pk': f'USER#{guest_sub}', ':sk': 'LIST#'},
+        )
+        claimed = []
+        for membership in response.get('Items', []):
+            list_id = membership['sk'][len('LIST#'):]
+            table.delete_item(Key={'pk': f'USER#{guest_sub}', 'sk': f'LIST#{list_id}'})
+            record = _get_list_record(list_id)
+            if not record:
+                continue
+            members = record.get('members') or {}
+            members.pop(guest_sub, None)
+            members.setdefault(request.user_sub, request.user_name)
+            if record.get('owner_sub') == guest_sub:
+                table.update_item(
+                    Key={'pk': f'LIST#{list_id}', 'sk': 'META'},
+                    UpdateExpression='SET members = :m, owner_sub = :o',
+                    ExpressionAttributeValues={':m': members, ':o': request.user_sub},
+                )
+            else:
+                table.update_item(
+                    Key={'pk': f'LIST#{list_id}', 'sk': 'META'},
+                    UpdateExpression='SET members = :m',
+                    ExpressionAttributeValues={':m': members},
+                )
+            table.put_item(Item={'pk': f'USER#{request.user_sub}', 'sk': f'LIST#{list_id}'})
+            claimed.append(list_id)
+        return jsonify({'claimed': claimed}), 200
+    except Exception as e:
+        print(f"Error claiming device lists: {e}")
+        return jsonify({'error': 'Failed to claim this device’s lists'}), 500
 
 
 # Rate-limited (before auth) so share codes can't be brute-forced
@@ -453,7 +548,7 @@ def join_list():
 
 @lists_bp.route('/api/aisle-overrides', methods=['PUT'])
 @rate_limited
-@require_auth
+@require_auth(guests=False)
 def put_aisle_override():
     """Record (or clear) the caller's aisle/category correction for one item at
     a store, then recompute that item's consensus. Send placement=null to

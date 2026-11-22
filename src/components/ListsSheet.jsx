@@ -1,17 +1,17 @@
 import React, { useState } from 'react';
 import Sheet from './Sheet';
+import { daysAgoLabel } from '../listsStore';
 
-// Switch between lists, one row per unique name (active or, if none is
-// active under that name, the most recently completed trip), or create a
-// new list. Per-item purchase history lives inline on the current list
-// screen ("Bought before"), not here — this is just list-level switching.
+// Switch between lists, one row per list, or create a new list. A list is a
+// permanent named thing that carries its own purchase history, so every row
+// just switches to it — there are no finished trips to reopen here. Per-item
+// history lives inline on the current list screen ("Bought before").
 const ListsSheet = ({
   open,
   onClose,
-  listGroups = [],
+  lists = [],
   currentListId,
   onSelectList,
-  onReopenList,
   onCreateList,
   onDeleteList,
   toast,
@@ -24,11 +24,11 @@ const ListsSheet = ({
     if (!name) return;
     // "Your Lists" only ever shows one active list per name — block a second
     // one here rather than letting it exist invisibly behind the first.
-    const collision = listGroups.find((g) => g.isActive && g.name.trim().toLowerCase() === name.toLowerCase());
+    const collision = lists.find((l) => l.name.trim().toLowerCase() === name.toLowerCase());
     if (collision) {
       toast(`A list named "${collision.name}" already exists`, {
         actions: [
-          { label: 'Switch to Existing', onClick: () => onSelectList(collision.list.id) },
+          { label: 'Switch to Existing', onClick: () => onSelectList(collision.id) },
           { label: 'Rename', onClick: () => setNewName(`${name} (copy)`) },
         ],
       });
@@ -46,34 +46,34 @@ const ListsSheet = ({
         Your Lists
       </h3>
 
-      {listGroups.map(({ name, list, isActive }) => (
+      {lists.map((list) => (
         <div
-          key={name}
+          key={list.id}
           className="af-card"
-          onClick={() => (isActive ? onSelectList(list.id) : onReopenList(list.id))}
+          onClick={() => onSelectList(list.id)}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <span style={{ fontSize: '15px', fontWeight: 600, flex: 1 }}>
-              {name}
-              {isActive && list.id === currentListId && (
+              {list.name}
+              {list.id === currentListId && (
                 <span style={{ fontSize: '10px', fontWeight: 700, color: 'var(--af-focus)', marginLeft: '8px' }}>
                   CURRENT
                 </span>
               )}
             </span>
-            {isActive && list.members && list.members.length > 1 && (
+            {list.members && list.members.length > 1 && (
               <span className="af-badge">
                 <i className="fa-solid fa-user-group" style={{ fontSize: '9px', marginRight: '4px' }} />
                 Shared
               </span>
             )}
-            {listGroups.length > 1 && (
+            {lists.length > 1 && (
               <button
                 className="af-itemremove"
                 title="Delete list"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDeleteList(name);
+                  onDeleteList(list);
                 }}
               >
                 <i className="fa-solid fa-trash-can" style={{ fontSize: '12px' }} />
@@ -83,6 +83,7 @@ const ListsSheet = ({
           <div style={{ fontSize: '12px', color: 'var(--af-text-muted)', marginTop: '4px' }}>
             {list.items.length} item{list.items.length === 1 ? '' : 's'}
             {list.store ? ` · ${list.store.name}` : ''}
+            {list.lastShoppedAt ? ` · shopped ${daysAgoLabel(list.lastShoppedAt)}` : ''}
           </div>
         </div>
       ))}
