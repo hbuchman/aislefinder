@@ -195,6 +195,7 @@ const CurrentListScreen = ({
   const suggestions = query
     ? frequentItems.filter((name) => name.toLowerCase().includes(query))
     : frequentItems;
+  const duplicate = query ? list.items.find((it) => it.name === query) : null;
 
   const addSuggestion = (name) => {
     addItem(list.id, name);
@@ -245,16 +246,23 @@ const CurrentListScreen = ({
         </div>
       )}
 
-      {/* Quick add */}
-      <div style={{ display: 'flex', gap: '8px', margin: '10px 16px 4px' }}>
+      {/* Quick add. A real form submit (rather than a keydown handler alone) is
+          what makes the on-screen keyboard's return/done/checkmark key add the
+          item on both platforms, instead of just dismissing the keyboard. */}
+      <form
+        onSubmit={(e) => { e.preventDefault(); handleAdd(); }}
+        style={{ display: 'flex', gap: '8px', margin: '10px 16px 4px' }}
+      >
         <input
           ref={inputRef}
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') handleAdd(); }}
           onPaste={handlePaste}
           placeholder="Add an item…"
+          enterKeyHint="done"
+          autoCapitalize="none"
+          autoCorrect="off"
           className="af-input"
           style={{
             flex: 1,
@@ -268,7 +276,7 @@ const CurrentListScreen = ({
           }}
         />
         <button
-          onClick={handleAdd}
+          type="submit"
           className="af-btn"
           title="Add item"
           style={{ width: '46px', fontSize: '18px', borderRadius: '10px', padding: 0 }}
@@ -276,6 +284,7 @@ const CurrentListScreen = ({
           <i className="fa-solid fa-plus" />
         </button>
         <button
+          type="button"
           onClick={() => photoInputRef.current?.click()}
           className="af-btn"
           title="Add items from a photo of your list"
@@ -291,7 +300,18 @@ const CurrentListScreen = ({
           onChange={handlePhoto}
           style={{ display: 'none' }}
         />
-      </div>
+      </form>
+
+      {/* Items keep their insertion order (newest first) rather than sorting as
+          you type — re-ordering under your thumb mid-keystroke is disorienting,
+          and the one thing sorting would have answered ("did I already add
+          this?") is answered directly here instead. */}
+      {duplicate && (
+        <div style={{ fontSize: '12px', color: 'var(--af-text-muted)', padding: '6px 16px 0' }}>
+          <i className="fa-solid fa-circle-check" style={{ fontSize: '11px', marginRight: '6px', color: 'var(--af-green)' }} />
+          {duplicate.name} is already on your list
+        </div>
+      )}
 
       {/* Frequent-item suggestions from history — stay visible while typing
           and narrow to matches, since that's the moment they help most */}
@@ -320,7 +340,7 @@ const CurrentListScreen = ({
       )}
 
       {/* Items */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '8px 8px 16px' }}>
+      <div style={{ flex: 1, overflowY: 'auto', WebkitOverflowScrolling: 'touch', padding: '8px 8px 16px' }}>
         {list.items.length === 0 && (
           <div style={{ textAlign: 'center', padding: '40px 20px', color: 'var(--af-text-faint)' }}>
             <i className="fa-solid fa-basket-shopping" style={{ fontSize: '32px', marginBottom: '12px', display: 'block' }} />

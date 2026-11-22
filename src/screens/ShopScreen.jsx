@@ -51,8 +51,11 @@ const ShopGroup = ({ group, index, collapsed, checkedItems, overrides = {}, onTo
             backgroundColor: snapshot.isDragging ? 'var(--af-highlight-bg)' : 'transparent',
           }}
         >
+          {/* The drag handle is the grip icon alone, never the whole header:
+              a handle has to take touchAction 'none' to drag at all, and a
+              full-width one made every section header a dead zone where the
+              checklist wouldn't scroll. Same split the item rows below use. */}
           <div
-            {...provided.dragHandleProps}
             onClick={() => onToggleCollapse(group.name)}
             style={{
               display: 'flex',
@@ -61,20 +64,35 @@ const ShopGroup = ({ group, index, collapsed, checkedItems, overrides = {}, onTo
               padding: '8px 10px',
               backgroundColor: complete ? 'var(--af-green)' : 'var(--af-surface)',
               borderRadius: '6px',
-              cursor: 'grab',
+              cursor: 'pointer',
               fontWeight: 600,
               fontSize: '13px',
               color: complete ? 'white' : 'var(--af-text)',
               transition: 'background-color 0.2s ease',
-              // Touch drag needs the browser out of the way: no scroll
-              // stealing, and no iOS long-press text-selection/callout
-              touchAction: 'none',
               userSelect: 'none',
               WebkitUserSelect: 'none',
-              WebkitTouchCallout: 'none',
             }}
           >
-            <i className="fa-solid fa-grip-vertical" style={{ color: complete ? 'rgba(255,255,255,0.6)' : 'var(--af-text-muted)', fontSize: '14px', flexShrink: 0 }} />
+            <span
+              {...provided.dragHandleProps}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                padding: '4px',
+                margin: '-4px',
+                flexShrink: 0,
+                cursor: 'grab',
+                // Touch drag needs the browser out of the way: no scroll
+                // stealing, and no iOS long-press text-selection/callout
+                touchAction: 'none',
+                userSelect: 'none',
+                WebkitUserSelect: 'none',
+                WebkitTouchCallout: 'none',
+              }}
+            >
+              <i className="fa-solid fa-grip-vertical" style={{ color: complete ? 'rgba(255,255,255,0.6)' : 'var(--af-text-muted)', fontSize: '14px', flexShrink: 0 }} />
+            </span>
             <div
               onClick={(e) => { e.stopPropagation(); onToggleGroup(group); }}
               style={{
