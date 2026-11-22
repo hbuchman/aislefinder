@@ -1,7 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { act } from 'react-dom/test-utils';
-import { useLists, newItem } from './listsStore';
+import { useLists, newItem, listHistoryItems } from './listsStore';
 import { saveState } from './storage';
 
 jest.mock('./auth', () => ({ getAccessToken: jest.fn() }));
@@ -21,7 +21,6 @@ const { putAisleOverride, resolveAisleOverrides, fetchLists, deleteListRemote, p
 const rawList = (overrides) => ({
   id: 'list-id',
   name: 'Groceries',
-  status: 'active',
   items: [],
   store: null,
   organized: null,
@@ -32,11 +31,15 @@ const rawList = (overrides) => ({
   customCategoryOrder: null,
   shareCode: null,
   members: [],
+  history: {},
   createdAt: '2024-01-01T00:00:00.000Z',
   updatedAt: '2024-01-01T00:00:00.000Z',
-  completedAt: null,
+  lastShoppedAt: null,
   ...overrides,
 });
+
+// A record in the old per-trip shape, for the migration tests
+const legacyList = (overrides) => ({ ...rawList({}), status: 'active', completedAt: null, ...overrides });
 
 // Minimal harness: renders the hook and exposes its return value on a ref so
 // tests can call mutations and read back state without a UI.
@@ -65,7 +68,7 @@ beforeEach(() => {
   pushList.mockReset().mockResolvedValue({});
 });
 
-it('finishing a shop early keeps unchecked items on an active list instead of deleting them', () => {
+it('finishing a shop folds what was bought into history and keeps the rest on the same list', () => {
   const { storeRef, rerender } = setup();
 
   let listId;
@@ -80,30 +83,24 @@ it('finishing a shop early keeps unchecked items on an active list instead of de
 
   // Check off only one item, mirroring ShopScreen's checkedItems shape
   act(() => {
-    storeRef.current.updateList(listId, (l) => ({
-      checkedItems: { 'Dairy::milk': true },
-    }));
+    storeRef.current.updateList(listId, () => ({ checkedItems: { 'Dairy::milk': true } }));
   });
   rerender();
 
   act(() => { storeRef.current.completeList(listId); });
   rerender();
 
-  const { lists, currentList, completedLists } = storeRef.current;
+  const { lists, currentList } = storeRef.current;
 
-  const completed = lists.find((l) => l.id === listId);
-  expect(completed.status).toBe('completed');
-  expect(completed.items.map((it) => it.name)).toEqual(['milk']);
-
-  // Unchecked items must still exist somewhere, on an active list
-  expect(currentList).not.toBeNull();
-  expect(currentList.status).toBe('active');
+  // The list itself survives the shop — no archived copy, nothing to reopen
+  expect(lists.filter((l) => l.name === 'Groceries')).toHaveLength(1);
+  expect(currentList.id).toBe(listId);
   expect(currentList.items.map((it) => it.name).sort()).toEqual(['bread', 'eggs']);
-
-  expect(completedLists.some((l) => l.id === listId)).toBe(true);
+  expect(currentList.checkedItems).toEqual({});
+  expect(listHistoryItems(currentList).map((h) => [h.name, h.count])).toEqual([['milk', 1]]);
 });
 
-it('finishing a fully checked-off shop archives everything and starts a fresh empty list', () => {
+it('shopping the same list twice counts each purchase in its history', () => {
   const { storeRef, rerender } = setup();
 
   let listId;
@@ -114,17 +111,38 @@ it('finishing a fully checked-off shop archives everything and starts a fresh em
   });
   rerender();
 
+  for (const _ of [1, 2]) {
+    act(() => {
+      storeRef.current.addItem(listId, 'milk');
+      storeRef.current.updateList(listId, () => ({ checkedItems: { 'Dairy::milk': true } }));
+    });
+    rerender();
+    act(() => { storeRef.current.completeList(listId); });
+    rerender();
+  }
+
+  const { lists, currentList } = storeRef.current;
+  expect(lists.filter((l) => l.name === 'Groceries')).toHaveLength(1);
+  expect(currentList.items).toHaveLength(0);
+  expect(listHistoryItems(currentList)[0]).toMatchObject({ name: 'milk', count: 2 });
+});
+
+it('finishing a shop with nothing checked off leaves the list alone', () => {
+  const { storeRef, rerender } = setup();
+
+  let listId;
   act(() => {
-    storeRef.current.updateList(listId, () => ({ checkedItems: { 'Dairy::milk': true } }));
+    const list = storeRef.current.createList('Groceries');
+    listId = list.id;
+    storeRef.current.addItem(listId, 'milk');
   });
   rerender();
 
   act(() => { storeRef.current.completeList(listId); });
   rerender();
 
-  const { currentList } = storeRef.current;
-  expect(currentList.items).toHaveLength(0);
-  expect(currentList.id).not.toBe(listId);
+  expect(storeRef.current.currentList.items.map((it) => it.name)).toEqual(['milk']);
+  expect(listHistoryItems(storeRef.current.currentList)).toEqual([]);
 });
 
 it('newItem still normalizes names the same way used to key checkedItems', () => {
@@ -171,61 +189,76 @@ it('a resync adopts the resolved placement once the local correction has confirm
   expect(storeRef.current.aisleOverrides['store-1'].milk).toEqual({ kind: 'aisle', value: 3, source: 'community' });
 });
 
-it('finishing a shop early merges leftovers into an existing active list with the same name instead of duplicating it', () => {
-  const { storeRef, rerender } = setup();
-
-  let listId;
-  let otherId;
-  act(() => {
-    const list = storeRef.current.createList('Groceries');
-    listId = list.id;
-    storeRef.current.addItem(listId, 'milk');
-    storeRef.current.addItem(listId, 'eggs');
+it('migrates old completed trips into their list\u2019s purchase history', () => {
+  const active = legacyList({
+    id: 'list-a',
+    items: [newItem('bread')],
+    updatedAt: '2024-03-01T00:00:00.000Z',
   });
-  rerender();
-  act(() => {
-    const other = storeRef.current.createList('Groceries');
-    otherId = other.id;
-    storeRef.current.addItem(otherId, 'bread');
+  const trip = legacyList({
+    id: 'trip-1',
+    status: 'completed',
+    items: [newItem('milk'), newItem('eggs')],
+    store: { id: 'store-1', name: "Woodman's" },
+    completedAt: '2024-02-01T00:00:00.000Z',
   });
-  rerender();
-
-  act(() => {
-    storeRef.current.updateList(listId, () => ({ checkedItems: { 'Dairy::milk': true } }));
+  const olderTrip = legacyList({
+    id: 'trip-2',
+    status: 'completed',
+    items: [newItem('milk')],
+    completedAt: '2024-01-01T00:00:00.000Z',
   });
-  rerender();
+  saveState('lists', [active, trip, olderTrip]);
 
-  act(() => { storeRef.current.completeList(listId); });
-  rerender();
+  const { storeRef } = setup();
+  const { lists, currentList } = storeRef.current;
 
-  const activeGroceries = storeRef.current.lists.filter((l) => l.status === 'active' && l.name === 'Groceries');
-  expect(activeGroceries).toHaveLength(1);
-  expect(activeGroceries[0].id).toBe(otherId);
-  expect(activeGroceries[0].items.map((it) => it.name).sort()).toEqual(['bread', 'eggs']);
+  // One list per name, and the trips are gone as records
+  expect(lists).toHaveLength(1);
+  expect(lists[0].id).toBe('list-a');
+  expect(currentList.items.map((it) => it.name)).toEqual(['bread']);
+
+  const history = listHistoryItems(currentList);
+  expect(history.map((h) => [h.name, h.count])).toEqual([['milk', 2], ['eggs', 1]]);
+  expect(history[0].lastStore).toBe("Woodman's");
+
+  // The server still holds those trip records, so their deletes are queued
+  expect(JSON.parse(localStorage.getItem('af_dirtyDeleteIds')).sort())
+    .toEqual(['trip-1', 'trip-2']);
 });
 
-it('starting up with two active lists sharing a name merges them into one and archives the other into history', () => {
-  const older = rawList({
-    id: 'list-a',
-    items: [newItem('milk')],
-    updatedAt: '2024-01-01T00:00:00.000Z',
-  });
-  const newer = rawList({
-    id: 'list-b',
-    items: [newItem('eggs')],
-    updatedAt: '2024-02-01T00:00:00.000Z',
-  });
-  saveState('lists', [older, newer]);
+it('migrates a name whose only records are finished trips back into a real list', () => {
+  saveState('lists', [
+    legacyList({ id: 'other', name: 'Costco', updatedAt: '2024-03-01T00:00:00.000Z' }),
+    legacyList({
+      id: 'trip-1',
+      name: "Woodman's",
+      status: 'completed',
+      items: [newItem('milk')],
+      completedAt: '2024-02-01T00:00:00.000Z',
+    }),
+  ]);
+
+  const { storeRef } = setup();
+  const names = storeRef.current.lists.map((l) => l.name).sort();
+  expect(names).toEqual(['Costco', "Woodman's"]);
+
+  const woodmans = storeRef.current.lists.find((l) => l.name === "Woodman's");
+  expect(woodmans.items).toEqual([]);
+  expect(listHistoryItems(woodmans).map((h) => h.name)).toEqual(['milk']);
+});
+
+it('migration merges two active lists that share a name into one', () => {
+  saveState('lists', [
+    legacyList({ id: 'list-a', items: [newItem('milk')], updatedAt: '2024-01-01T00:00:00.000Z' }),
+    legacyList({ id: 'list-b', items: [newItem('eggs')], updatedAt: '2024-02-01T00:00:00.000Z' }),
+  ]);
 
   const { storeRef } = setup();
 
-  const active = storeRef.current.lists.filter((l) => l.name === 'Groceries' && l.status === 'active');
-  expect(active).toHaveLength(1);
-  expect(active[0].id).toBe('list-b');
-  expect(active[0].items.map((it) => it.name).sort()).toEqual(['eggs', 'milk']);
-
-  const archived = storeRef.current.lists.find((l) => l.id === 'list-a');
-  expect(archived.status).toBe('completed');
+  expect(storeRef.current.lists).toHaveLength(1);
+  expect(storeRef.current.lists[0].id).toBe('list-b');
+  expect(storeRef.current.lists[0].items.map((it) => it.name).sort()).toEqual(['eggs', 'milk']);
 });
 
 it('pullRemote does not resurrect a list whose delete is still unconfirmed', async () => {

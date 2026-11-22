@@ -40,8 +40,8 @@ const CurrentListScreen = ({
   editItem,
   frequentItems,
   hideFrequentItem,
-  historyGroup,
-  onDeleteHistory,
+  pastItems: history = [],
+  onClearHistory,
   onDeleteHistoryItem,
   updateList,
   organizeList,
@@ -98,19 +98,17 @@ const CurrentListScreen = ({
     }
   }), [list, organizeList]);
 
-  // "Bought before" — past purchases under this list's name, minus whatever's
+  // "Bought before" — this list's own purchase history, minus whatever's
   // already on the list (no point suggesting something you're already buying)
   const onListNames = useMemo(
     () => new Set(list ? list.items.map((it) => it.name) : []),
     [list]
   );
 
-  const pastItems = useMemo(() => {
-    if (!historyGroup) return [];
-    return historyGroup.items
-      .filter((it) => !onListNames.has(it.name))
-      .sort((a, b) => b.count - a.count);
-  }, [historyGroup, onListNames]);
+  const pastItems = useMemo(
+    () => history.filter((it) => !onListNames.has(itemKey(it.name))),
+    [history, onListNames]
+  );
 
   if (!list) return null;
 
@@ -413,11 +411,11 @@ const CurrentListScreen = ({
               <span className="af-sectionlabel" style={{ margin: 0, flex: 1 }}>
                 Bought before
               </span>
-              {onDeleteHistory && (
+              {onClearHistory && (
                 <button
                   className="af-itemremove"
                   title="Clear this list's history"
-                  onClick={() => onDeleteHistory(list.name)}
+                  onClick={() => onClearHistory(list.id)}
                 >
                   <i className="fa-solid fa-trash-can" style={{ fontSize: '12px' }} />
                 </button>
@@ -449,7 +447,7 @@ const CurrentListScreen = ({
                   <button
                     className="af-itemremove"
                     title="Remove from history"
-                    onClick={() => onDeleteHistoryItem(list.name, it.name)}
+                    onClick={() => onDeleteHistoryItem(list.id, it.name)}
                   >
                     <i className="fa-solid fa-xmark" />
                   </button>

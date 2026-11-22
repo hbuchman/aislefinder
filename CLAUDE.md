@@ -31,10 +31,19 @@ Route logic must live in the blueprints, never in the entry points, so the two s
 ### React frontend (`src/`)
 
 - `AisleFinder.jsx` — shell: screen routing, theme CSS variables, toasts
-- `screens/` — CurrentList (home), MyLists, History, Shop
-- `components/` — TopBar, bottom sheets (Account/Share/Store), Logo
+- `screens/` — CurrentList (home), Shop, ShopSummary, Chat
+- `components/` — TopBar, bottom sheets (Account/Share/Store/Lists/Aisle/ItemInfo), Logo
 - `listsStore.js` — lists data model + server sync hook; `storage.js` — localStorage with a durable Capacitor Preferences mirror on native
 - `api.js` — backend fetch helpers; `auth.js` — Cognito auth; `listUtils.js` — markdown list helpers
+
+**A list is permanent; there are no trips.** One record per list name, carrying
+its own purchase history (`history`: itemKey → {name, count, lastAt, lastStore}).
+Finishing a shop (`completeList`) folds the checked-off items into that history,
+drops them from `items`, and leaves anything unchecked on the list — it never
+creates an archived copy, so nothing can be "reopened" into a stale list. The
+`status: 'completed'` per-trip records this replaced are migrated into their
+list's history on first load by `migrateTripsToHistory`, which also merges
+same-name duplicates; it's idempotent and keyed off the old `status` field.
 - Backend returns markdown (`## Header\n- item`); the frontend parses and reformats it for display/copy
 
 ## Running

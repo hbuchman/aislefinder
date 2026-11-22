@@ -1,7 +1,9 @@
 import React from 'react';
 
 // Shown once the last item is checked off (confetti has already played over
-// the checklist) or when shopping is finished early. Centered, single-column
+// the checklist) or when shopping is finished early. Tapping Done folds what
+// was checked off into the list's purchase history; whatever wasn't stays on
+// the list. Centered, single-column
 // layout — deliberately not a stats-tile grid — with total time as the hero
 // number and the single hardest-to-find item called out underneath it.
 const ShopSummary = ({ totalItems, checkedCount, shopStartTime, hardestToFind, list, onDone }) => {
@@ -39,7 +41,7 @@ const ShopSummary = ({ totalItems, checkedCount, shopStartTime, hardestToFind, l
         </div>
 
         <h2 style={{ margin: '0 0 10px', fontSize: 22, fontWeight: 700, color: 'var(--af-text)' }}>
-          {allDone ? 'Shopping Complete!' : 'Trip Finished!'}
+          {allDone ? 'Shopping Complete!' : 'Shopping Saved!'}
         </h2>
 
         {list.store && (

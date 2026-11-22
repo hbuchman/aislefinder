@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { sendChatMessage } from '../api';
 import { buildChatContext } from '../listsStore';
 
-const ChatScreen = ({ currentList, completedLists, onBack }) => {
+const ChatScreen = ({ currentList, lists, onBack }) => {
   const [messages, setMessages] = useState([]); // [{role: 'user'|'assistant', content}]
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -24,7 +24,7 @@ const ChatScreen = ({ currentList, completedLists, onBack }) => {
     setMessages((prev) => [...prev, { role: 'user', content: text }]);
     setSending(true);
     try {
-      const context = buildChatContext(currentList, completedLists);
+      const context = buildChatContext(currentList, lists);
       const reply = await sendChatMessage({ message: text, history, context });
       setMessages((prev) => [...prev, { role: 'assistant', content: reply || "I didn't quite catch that." }]);
     } catch (err) {

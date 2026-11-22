@@ -5,15 +5,14 @@ import ListsSheet from './ListsSheet';
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
-const existingList = { id: 'list-1', items: [], store: null };
+const existingList = { id: 'list-1', name: 'Test', items: [], store: null };
 
 const baseProps = (overrides = {}) => ({
   open: true,
   onClose: jest.fn(),
-  listGroups: [{ name: 'Test', list: existingList, isActive: true }],
+  lists: [existingList],
   currentListId: 'list-1',
   onSelectList: jest.fn(),
-  onReopenList: jest.fn(),
   onCreateList: jest.fn(),
   onDeleteList: jest.fn(),
   toast: jest.fn(),
@@ -52,7 +51,7 @@ it('creates a list with a unique name', () => {
   expect(props.onCreateList).toHaveBeenCalledWith('Costco');
 });
 
-it('blocks creating a second active list with a name already in use and offers Switch/Rename', () => {
+it('blocks creating a second list with a name already in use and offers Switch/Rename', () => {
   const props = baseProps();
   const div = render(props);
 

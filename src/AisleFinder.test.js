@@ -17,8 +17,8 @@ beforeEach(() => {
 
 it('renders the current-list home screen in guest mode', () => {
   const div = render();
-  expect(div.textContent).toContain('AisleFinder');
-  expect(div.textContent).toContain('Guest');
+  expect(div.querySelector('svg[aria-label="AisleFinder logo"]')).not.toBeNull();
+  expect(div.textContent).toContain('My Groceries');
   expect(div.textContent).toContain('Shop');
   expect(div.querySelector('input[placeholder*="Add an item"]')).not.toBeNull();
 });

@@ -103,30 +103,25 @@ const AisleFinder = () => {
     setSheet(null);
   };
 
-  const handleReopenList = (id) => {
-    store.reopenList(id);
-    setScreen('list');
-    setSheet(null);
-    toast('Trip reopened');
-  };
-
   const handleCreateList = (name) => {
     store.createList(name);
     setScreen('list');
     setSheet(null);
   };
 
-  const handleDeleteListGroup = (name) => {
-    if (window.confirm(`Delete "${name}"? This can't be undone.`)) {
-      store.lists.filter((l) => l.name === name).forEach((l) => store.deleteList(l.id));
+  // Deleting a list takes its shopping history with it — that history is part
+  // of the list now, not a pile of separate trip records.
+  const handleDeleteList = (list) => {
+    if (window.confirm(`Delete "${list.name}" and its shopping history? This can't be undone.`)) {
+      store.deleteList(list.id);
       toast('Deleted');
     }
   };
 
-  const handleDeleteHistoryGroup = (name) => {
-    if (window.confirm(`Delete all shopping history for "${name}"? This can't be undone.`)) {
-      store.completedLists.filter((l) => l.name === name).forEach((l) => store.deleteList(l.id));
-      toast('Deleted');
+  const handleClearHistory = (listId) => {
+    if (window.confirm("Forget everything this list has bought before? This can't be undone.")) {
+      store.clearHistory(listId);
+      toast('History cleared');
     }
   };
 
@@ -768,10 +763,8 @@ const AisleFinder = () => {
             editItem={store.editItem}
             frequentItems={store.frequentItems}
             hideFrequentItem={store.hideFrequentItem}
-            historyGroup={store.currentList
-              ? store.purchaseHistory.find((g) => g.name === store.currentList.name) || null
-              : null}
-            onDeleteHistory={handleDeleteHistoryGroup}
+            pastItems={store.currentHistory}
+            onClearHistory={handleClearHistory}
             onDeleteHistoryItem={store.deleteHistoryItem}
             updateList={store.updateList}
             organizeList={store.organizeList}
@@ -784,7 +777,7 @@ const AisleFinder = () => {
         {screen === 'chat' && (
           <ChatScreen
             currentList={store.currentList}
-            completedLists={store.completedLists}
+            lists={store.lists}
             onBack={() => setScreen('list')}
           />
         )}
@@ -799,7 +792,9 @@ const AisleFinder = () => {
             onExit={() => setScreen('list')}
             onFinished={(finishedEarly) => {
               setScreen('list');
-              toast(finishedEarly ? 'Trip saved — unbought items kept on your list' : 'Trip saved to your lists');
+              toast(finishedEarly
+                ? 'Shop saved — unbought items kept on your list'
+                : 'Shop saved to this list’s history');
             }}
             onShowStore={() => setSheet('store')}
             toast={toast}
@@ -843,12 +838,11 @@ const AisleFinder = () => {
       <ListsSheet
         open={sheet === 'lists'}
         onClose={() => setSheet(null)}
-        listGroups={store.listGroups}
+        lists={store.lists}
         currentListId={store.currentList ? store.currentList.id : null}
         onSelectList={openList}
-        onReopenList={handleReopenList}
         onCreateList={handleCreateList}
-        onDeleteList={handleDeleteListGroup}
+        onDeleteList={handleDeleteList}
         toast={toast}
       />
 
