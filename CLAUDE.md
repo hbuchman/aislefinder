@@ -71,7 +71,11 @@ All credentials come from environment variables (never commit secrets):
 - `ANTHROPIC_API_KEY` — photo capture of grocery lists (`/api/photo-to-list` uses Claude vision); unset means the endpoint returns 503
 - Frontend: `REACT_APP_API_URL`, `REACT_APP_COGNITO_USER_POOL_ID`, `REACT_APP_COGNITO_CLIENT_ID`
 
-The default store is Kroger `01400943` ("4500S Smiths"), defined in `grocery_routes.py`.
+`DEFAULT_STORE_ID` in `grocery_routes.py` (Kroger `01400943`, "4500S Smiths") is
+a *search location only* — Kroger's Products API needs one. When a request
+carries no `store_id` of its own, every endpoint suppresses aisle numbers and
+in-aisle positions (and `/api/process-grocery-list` organizes by category),
+since those belong to a store the shopper didn't pick. See `_requested_store`.
 
 ## Development Notes
 

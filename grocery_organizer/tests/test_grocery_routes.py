@@ -74,11 +74,25 @@ class TestProcessGroceryList:
         response = client.post('/api/process-grocery-list', data={
             'file': (io.BytesIO(b'milk\nrice'), 'list.txt'),
             'output_format': 'aisle',
+            'store_id': '01400943',
+            'store': '4500S Smiths',
         })
         assert response.status_code == 200
         body = response.get_data(as_text=True)
         assert '## Dairy\n- milk' in body
         assert '## Aisle 5\n- rice' in body
+
+    def test_no_store_falls_back_to_categories(self, client):
+        """Aisle numbers belong to a store, so a request that picks none must
+        never come back labelled with the default search store's aisles."""
+        response = client.post('/api/process-grocery-list', data={
+            'file': (io.BytesIO(b'milk\nrice'), 'list.txt'),
+            'output_format': 'aisle',
+        })
+        assert response.status_code == 200
+        body = response.get_data(as_text=True)
+        assert 'Aisle' not in body
+        assert '## Dairy\n- milk' in body
 
     def test_missing_file_is_400(self, client):
         response = client.post('/api/process-grocery-list', data={})
@@ -199,12 +213,20 @@ class TestFindStores:
 
 class TestFindItemAisle:
     def test_aisle_number_formatted(self, client):
-        response = client.post('/api/find-item-aisle', json={'item': 'rice'})
+        response = client.post('/api/find-item-aisle',
+                               json={'item': 'rice', 'store_id': '01400943'})
         assert response.status_code == 200
         assert response.get_json()['aisle'] == 'Aisle 5'
 
+    def test_no_store_reports_the_category_instead_of_an_aisle(self, client):
+        response = client.post('/api/find-item-aisle', json={'item': 'rice'})
+        body = response.get_json()
+        assert body['aisle'] == 'Grocery'
+        assert body['aisle_number'] == -1
+
     def test_category_fallback(self, client):
-        response = client.post('/api/find-item-aisle', json={'item': 'milk'})
+        response = client.post('/api/find-item-aisle',
+                               json={'item': 'milk', 'store_id': '01400943'})
         assert response.get_json()['aisle'] == 'Dairy'
 
     def test_not_found_message(self, client):
@@ -222,7 +244,8 @@ class TestFindItemAisle:
 
 class TestItemDetails:
     def test_returns_details(self, client):
-        response = client.post('/api/item-details', json={'item': 'rice'})
+        response = client.post('/api/item-details',
+                               json={'item': 'rice', 'store_id': '01400943'})
         assert response.status_code == 200
         data = response.get_json()
         assert 'results' in data
@@ -230,6 +253,13 @@ class TestItemDetails:
         assert first['name'] == 'Long Grain Rice'
         assert first['image'] == 'https://example.com/rice.jpg'
         assert first['location']['aisle'] == '5'
+
+    def test_no_store_keeps_the_product_but_drops_its_location(self, client):
+        response = client.post('/api/item-details', json={'item': 'rice'})
+        assert response.status_code == 200
+        first = response.get_json()['results'][0]
+        assert first['name'] == 'Long Grain Rice'
+        assert first['location'] is None
 
     def test_not_found_is_404(self, client):
         response = client.post('/api/item-details', json={'item': 'unobtainium'})

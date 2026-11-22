@@ -7,13 +7,19 @@ const jsonHeaders = (token) => ({
   ...(token ? { Authorization: `Bearer ${token}` } : {}),
 });
 
+// A store is sent only when the shopper actually picked one. Defaulting to
+// some arbitrary Kroger store (as this used to) meant a list with no store
+// still came back labelled with that store's aisle numbers — see the
+// no-store handling in grocery_routes.py.
 export const processGroceryList = async ({ items, format, store }) => {
   const formData = new FormData();
   const blob = new Blob([items.join('\n')], { type: 'text/plain' });
   formData.append('file', blob, 'grocery-list.txt');
   formData.append('output_format', format);
-  formData.append('store_id', store ? store.id : '01400943');
-  formData.append('store', store ? store.name : '4500S Smiths');
+  if (store) {
+    formData.append('store_id', store.id);
+    formData.append('store', store.name);
+  }
 
   const response = await fetch(`${API_BASE}/api/process-grocery-list`, {
     method: 'POST',
@@ -55,7 +61,7 @@ export const findItemAisle = async ({ item, store }) => {
     headers: jsonHeaders(),
     body: JSON.stringify({
       item,
-      store_id: store ? store.id : '01400943',
+      ...(store ? { store_id: store.id } : {}),
     }),
   });
   if (!response.ok) throw new Error("Couldn't look up that item");
@@ -76,7 +82,7 @@ export const fetchItemDetails = async ({ item, store }) => {
     headers: jsonHeaders(),
     body: JSON.stringify({
       item,
-      store_id: store ? store.id : '01400943',
+      ...(store ? { store_id: store.id } : {}),
     }),
   });
   if (response.status === 404) { itemDetailsCache.set(key, []); return []; }

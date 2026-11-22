@@ -841,7 +841,9 @@ const ItemInfoSheet = ({ item, store, onClose, onChangeAisle }) => {
               ) : (
                 <div style={{ marginTop: '14px', fontSize: '12px', color: 'var(--af-text-muted)' }}>
                   <i className="fa-solid fa-circle-info" style={{ marginRight: '5px' }} />
-                  Exact location unavailable
+                  {/* With no store chosen there are no aisles to report — say
+                      so rather than implying the lookup came up short */}
+                  {store ? 'Exact location unavailable' : 'Pick a store to see aisle locations'}
                   {details.category ? ` — look in ${details.category}` : ''}
                 </div>
               )}
