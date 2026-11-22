@@ -22,6 +22,9 @@ grocery_organizer/src/core/secrets.py
 # IDE
 .idea/
 
+# Claude Code personal settings (permissions, local paths)
+.claude/settings.local.json
+
 # Build output
 build/
 

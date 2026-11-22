@@ -27,7 +27,7 @@ Live at [aislefinder3000.com](https://aislefinder3000.com)
 ### 1. Clone the repo
 
 ```bash
-git clone https://github.com/Soapsuds/aislefinder.git
+git clone https://github.com/hbuchman/aislefinder.git
 cd aislefinder
 ```
 
@@ -98,4 +98,4 @@ The app is deployed on **Vercel**.
 
 ## Contributing
 
-Bug reports and feature requests are welcome at [github.com/Soapsuds/aislefinder/issues](https://github.com/Soapsuds/aislefinder/issues).
+Bug reports and feature requests are welcome at [github.com/hbuchman/aislefinder/issues](https://github.com/hbuchman/aislefinder/issues).
