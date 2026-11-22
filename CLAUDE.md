@@ -22,7 +22,7 @@ Item lookups run in parallel (ThreadPoolExecutor); a failed lookup becomes a "No
 ### Flask servers — shared blueprints, two entry points
 
 - **`grocery_routes.py`** (repo root) — blueprint with the grocery endpoints (`/api/process-grocery-list`, `/api/find-stores`, `/api/find-item-aisle`, `/api/item-details`, `/api/photo-to-list`, `/api/health`)
-- **`lists_backend.py`** (repo root) — blueprint for list sync/sharing (DynamoDB + Cognito); returns 503 when unconfigured so the frontend stays local-only
+- **`lists_backend.py`** (repo root) — blueprint for list sync/sharing (DynamoDB + Cognito); returns 503 when unconfigured so the frontend stays local-only. Callers authenticate either with a Cognito token or, for guests, an `X-AF-Device-Key` device key hashed into a `GUEST#…` member id (`require_auth(guests=False)` opts an endpoint out — account deletion and community aisle votes do). Guests only ever upload lists they've actually shared; `/api/account/claim-device` hands a device's shared lists to an account on sign-in
 - **`api_server.py`** — local dev server; registers both blueprints and adds local-only debug routes (`/api/debug-kroger`, `/debug`, `/health`)
 - **`api/index.py`** — Vercel serverless entry point; registers the same blueprints
 
@@ -34,7 +34,7 @@ Route logic must live in the blueprints, never in the entry points, so the two s
 - `screens/` — CurrentList (home), Shop, ShopSummary, Chat
 - `components/` — TopBar, bottom sheets (Account/Share/Store/Lists/Aisle/ItemInfo), Logo
 - `listsStore.js` — lists data model + server sync hook; `storage.js` — localStorage with a durable Capacitor Preferences mirror on native
-- `api.js` — backend fetch helpers; `auth.js` — Cognito auth; `listUtils.js` — markdown list helpers
+- `api.js` — backend fetch helpers; `auth.js` — Cognito auth; `deviceIdentity.js` — guest identity for sharing; `listUtils.js` — markdown list helpers
 
 **A list is permanent; there are no trips.** One record per list name, carrying
 its own purchase history (`history`: itemKey → {name, count, lastAt, lastStore}).

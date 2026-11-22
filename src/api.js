@@ -2,9 +2,25 @@
 // Vercel serverless mirror in production.
 const API_BASE = process.env.REACT_APP_API_URL || '';
 
-const jsonHeaders = (token) => ({
+// Every list-sync call takes a credential, which is either a Cognito access
+// token (a signed-in user) or this device's guest key — see deviceIdentity.js.
+// Guests identify themselves with a header the server hashes into a member id,
+// so they can share and join lists without an account.
+export const credentialHeaders = (credential) => {
+  if (!credential) return {};
+  if (typeof credential === 'string') return { Authorization: `Bearer ${credential}` };
+  if (credential.deviceKey) {
+    return {
+      'X-AF-Device-Key': credential.deviceKey,
+      ...(credential.deviceName ? { 'X-AF-Device-Name': credential.deviceName } : {}),
+    };
+  }
+  return {};
+};
+
+const jsonHeaders = (credential) => ({
   'Content-Type': 'application/json',
-  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  ...credentialHeaders(credential),
 });
 
 // A store is sent only when the shopper actually picked one. Defaulting to
@@ -169,6 +185,17 @@ export const deleteAccountRemote = async (token) => {
   });
   if (response.status === 503) return null; // sync not configured on server
   if (!response.ok) throw new Error("Couldn't delete your account — try again");
+  return response.json();
+};
+
+// Move the lists a guest shared or joined on this device onto the account that
+// just signed in on it, so signing up doesn't cut the device off from them.
+export const claimDeviceLists = async (token, credential) => {
+  const response = await fetch(`${API_BASE}/api/account/claim-device`, {
+    method: 'POST',
+    headers: { ...jsonHeaders(token), ...credentialHeaders(credential) },
+  });
+  if (!response.ok) return null; // best-effort: 503/403 just means nothing to claim
   return response.json();
 };
 

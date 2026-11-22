@@ -825,7 +825,7 @@ const AisleFinder = () => {
         user={auth.user}
         updateList={store.updateList}
         adoptRemoteList={store.adoptRemoteList}
-        onNeedAccount={() => setSheet('account')}
+        syncCredential={store.syncCredential}
         toast={toast}
       />
       <StoreSheet

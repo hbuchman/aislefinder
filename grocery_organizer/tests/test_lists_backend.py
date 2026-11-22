@@ -1,8 +1,10 @@
-"""Tests for the account-deletion endpoint in the lists_backend blueprint.
+"""Tests for the lists_backend blueprint: account deletion, aisle-override
+sync, and guest (device-key) sharing.
 
 DynamoDB and Cognito are stubbed so no AWS calls happen.
 """
 
+import hashlib
 import json
 from unittest.mock import patch
 
@@ -31,8 +33,14 @@ class FakeTable:
         self.items.pop((Key['pk'], Key['sk']), None)
 
     def query(self, **kwargs):
-        # Supports 'pk = :pk' alone, or with 'AND begins_with(sk, :sk)'
         values = kwargs['ExpressionAttributeValues']
+        # The byShareCode GSI: 'share_code = :c'
+        if kwargs.get('IndexName') == 'byShareCode':
+            return {'Items': [
+                item for item in self.items.values()
+                if item.get('share_code') == values[':c']
+            ]}
+        # Otherwise 'pk = :pk' alone, or with 'AND begins_with(sk, :sk)'
         pk = values[':pk']
         prefix = values.get(':sk')
         return {'Items': [
@@ -41,10 +49,10 @@ class FakeTable:
         ]}
 
     def update_item(self, Key, UpdateExpression, ExpressionAttributeValues):
-        # Supports single-field 'SET <field> = :v' expressions
-        field = UpdateExpression[len('SET '):].split(' =')[0]
-        value = next(iter(ExpressionAttributeValues.values()))
-        self.items[(Key['pk'], Key['sk'])][field] = value
+        # Supports 'SET <field> = :v' with one or more comma-separated pairs
+        for assignment in UpdateExpression[len('SET '):].split(','):
+            field, placeholder = (part.strip() for part in assignment.split('='))
+            self.items[(Key['pk'], Key['sk'])][field] = ExpressionAttributeValues[placeholder]
 
 
 class FakeCognito:
@@ -251,4 +259,97 @@ def test_resolve_non_member_cannot_probe_list(client):
 def test_aisle_override_503_when_unconfigured(client):
     with patch.object(lists_backend, 'sync_enabled', return_value=False):
         r = client.put('/api/aisle-overrides', headers=AUTH, json={})
+    assert r.status_code == 503
+
+
+# ---- Guest sharing (device keys) ----
+
+DEVICE_KEY = 'a' * 32
+GUEST_HEADERS = {'X-AF-Device-Key': DEVICE_KEY, 'X-AF-Device-Name': 'Sam'}
+GUEST_SUB = f"GUEST#{hashlib.sha256(DEVICE_KEY.encode()).hexdigest()[:32]}"
+
+
+def test_guest_can_share_a_list_and_a_user_can_join_it(client):
+    table = FakeTable()
+    sync, tbl = _configured(table)
+    with sync, tbl:
+        r = client.put('/api/lists/kitchen', headers=GUEST_HEADERS,
+                       json={'list': {'id': 'kitchen', 'name': 'Kitchen', 'items': []}})
+        assert r.status_code == 200
+        r = client.post('/api/lists/kitchen/share', headers=GUEST_HEADERS)
+        assert r.status_code == 200
+        code = r.get_json()['code']
+
+        # The code is all the other side needs, account or not
+        with _as('alice'):
+            r = client.post('/api/lists/join', headers=AUTH, json={'code': code})
+
+    assert r.status_code == 200
+    joined = r.get_json()['list']
+    assert joined['id'] == 'kitchen'
+    assert sorted(m['name'] for m in joined['members']) == ['Sam', 'alice']
+
+    record = table.items[('LIST#kitchen', 'META')]
+    assert record['owner_sub'] == GUEST_SUB
+    # Only the key's digest is stored — never the key itself
+    assert DEVICE_KEY not in json.dumps(record)
+
+
+def test_guest_lists_are_scoped_to_that_device(client):
+    table = FakeTable()
+    sync, tbl = _configured(table)
+    with sync, tbl:
+        client.put('/api/lists/mine', headers=GUEST_HEADERS,
+                   json={'list': {'id': 'mine', 'name': 'Mine', 'items': []}})
+        mine = client.get('/api/lists', headers=GUEST_HEADERS).get_json()['lists']
+        other = client.get('/api/lists',
+                           headers={'X-AF-Device-Key': 'b' * 32}).get_json()['lists']
+
+    assert [l['id'] for l in mine] == ['mine']
+    assert other == []
+
+
+def test_malformed_device_key_is_rejected(client):
+    table = FakeTable()
+    sync, tbl = _configured(table)
+    with sync, tbl:
+        r = client.get('/api/lists', headers={'X-AF-Device-Key': 'not-a-key'})
+    assert r.status_code == 401
+
+
+def test_guests_cannot_vote_on_community_aisle_placements(client):
+    """A device key costs nothing to mint, so votes stay account-only."""
+    table = FakeTable()
+    sync, tbl = _configured(table)
+    with sync, tbl:
+        r = client.put('/api/aisle-overrides', headers=GUEST_HEADERS,
+                       json={'storeId': 'S1', 'item': 'miso',
+                             'placement': {'kind': 'aisle', 'value': 9}})
+    assert r.status_code == 403
+
+
+def test_signing_in_claims_the_lists_shared_from_this_device(client):
+    table = FakeTable()
+    sync, tbl = _configured(table)
+    with sync, tbl:
+        client.put('/api/lists/kitchen', headers=GUEST_HEADERS,
+                   json={'list': {'id': 'kitchen', 'name': 'Kitchen', 'items': []}})
+        with _as('alice'):
+            r = client.post('/api/account/claim-device',
+                            headers={**AUTH, 'X-AF-Device-Key': DEVICE_KEY})
+            assert r.get_json() == {'claimed': ['kitchen']}
+            alices = client.get('/api/lists', headers=AUTH).get_json()['lists']
+        # The device no longer carries the list on its own
+        orphaned = client.get('/api/lists', headers=GUEST_HEADERS).get_json()['lists']
+
+    assert [l['id'] for l in alices] == ['kitchen']
+    assert orphaned == []
+    record = table.items[('LIST#kitchen', 'META')]
+    assert record['owner_sub'] == 'alice'
+    assert GUEST_SUB not in record['members']
+
+
+def test_guest_endpoints_still_503_when_sync_unconfigured(client):
+    with patch.object(lists_backend, 'sync_enabled', return_value=False):
+        r = client.get('/api/lists', headers=GUEST_HEADERS)
     assert r.status_code == 503

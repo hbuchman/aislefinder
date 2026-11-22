@@ -261,6 +261,33 @@ it('migration merges two active lists that share a name into one', () => {
   expect(storeRef.current.lists[0].items.map((it) => it.name).sort()).toEqual(['eggs', 'milk']);
 });
 
+it('a guest does not push lists they have never shared', async () => {
+  const { storeRef, rerender } = setup(); // no user
+
+  act(() => {
+    const list = storeRef.current.createList('Groceries');
+    storeRef.current.addItem(list.id, 'milk');
+  });
+  rerender();
+
+  await act(async () => { await storeRef.current.pullRemote(); });
+  expect(fetchLists).not.toHaveBeenCalled();
+  expect(pushList).not.toHaveBeenCalled();
+});
+
+it('a guest syncs a shared list, identified by this device rather than an account', async () => {
+  saveState('deviceKey', 'a'.repeat(32));
+  saveState('guestName', 'Sam');
+  saveState('lists', [rawList({ id: 'shared-1', shareCode: 'ABC123' })]);
+
+  const { storeRef } = setup(); // no user
+
+  await act(async () => { await storeRef.current.pullRemote(); });
+
+  expect(getAccessToken).not.toHaveBeenCalled();
+  expect(fetchLists).toHaveBeenCalledWith({ deviceKey: 'a'.repeat(32), deviceName: 'Sam' });
+});
+
 it('pullRemote does not resurrect a list whose delete is still unconfirmed', async () => {
   fetchLists.mockResolvedValue([rawList({ id: 'list-x' })]);
   deleteListRemote.mockReturnValue(new Promise(() => {})); // never confirms — stays dirty

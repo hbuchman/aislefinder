@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { flushSync } from 'react-dom';
-import { fetchLists, pushList, deleteListRemote, putAisleOverride, resolveAisleOverrides, processGroceryList } from './api';
+import { fetchLists, pushList, deleteListRemote, putAisleOverride, resolveAisleOverrides, processGroceryList, claimDeviceLists } from './api';
 import { getAccessToken } from './auth';
+import { guestCredential, hasDeviceKey } from './deviceIdentity';
 import {
   itemsHash,
   itemKey,
@@ -99,6 +100,13 @@ export const mergeHistories = (a = {}, b = {}) => {
   });
   return out;
 };
+
+// A list is on the server only once it's actually shared. Signed-in users sync
+// everything; a guest gets a server-side identity the moment they create or
+// join a share code (see deviceIdentity.js) and only these lists leave the
+// device, so guest sharing never turns into "every install uploads its lists".
+export const isSharedList = (list) =>
+  !!(list && (list.shareCode || (list.members && list.members.length > 1)));
 
 // The "Bought before" rows for a list: its history, most bought first.
 export const listHistoryItems = (list) =>
@@ -318,6 +326,8 @@ export const useLists = (user) => {
   const overridePushBackoff = useRef(makeBackoff());
   const deletePushBackoff = useRef(makeBackoff());
   const pushTimer = useRef(null);
+  // One claim attempt per session (see the sign-in pull effect below)
+  const claimedDevice = useRef(false);
 
   useEffect(() => { saveState('lists', lists); }, [lists]);
   useEffect(() => { saveState('currentListId', currentListId); }, [currentListId]);
@@ -340,6 +350,20 @@ export const useLists = (user) => {
     dirtyIds.current.add(id);
     saveState('dirtyListIds', [...dirtyIds.current]);
   }, []);
+
+  // ---- sync identity ----
+
+  // What the sync calls authenticate with: a Cognito access token when signed
+  // in, this device's guest key when not. Null means there's nothing to sync
+  // with — a guest who has never shared has no server-side identity at all.
+  const syncCredential = useCallback(async () => {
+    if (user) return (await getAccessToken()) || null;
+    return hasDeviceKey() ? guestCredential() : null;
+  }, [user]);
+
+  // Whether this install has any reason to talk to the backend at all.
+  const sharesAnyList = useMemo(() => lists.some(isSharedList), [lists]);
+  const syncActive = !!user || (sharesAnyList && hasDeviceKey());
 
   // ---- mutations ----
 
@@ -604,21 +628,23 @@ export const useLists = (user) => {
   }, [markDirty]);
 
   const deleteList = useCallback(async (id) => {
+    const target = lists.find((l) => l.id === id);
     setLists((prev) => prev.filter((l) => l.id !== id));
     dirtyIds.current.delete(id);
     saveState('dirtyListIds', [...dirtyIds.current]);
+    // A guest's unshared lists were never on the server, so there's nothing to
+    // delete there — and queueing one would keep the queue alive forever.
+    if (!user && !isSharedList(target)) return;
     dirtyDeleteIds.current.add(id);
     saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
-    if (user && isOnline()) {
-      const token = await getAccessToken();
-      if (token) {
-        deleteListRemote(token, id).then(() => {
-          dirtyDeleteIds.current.delete(id);
-          saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
-        }).catch(() => {});
-      }
-    }
-  }, [user]);
+    if (!isOnline()) return;
+    const credential = await syncCredential();
+    if (!credential) return;
+    deleteListRemote(credential, id).then(() => {
+      dirtyDeleteIds.current.delete(id);
+      saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
+    }).catch(() => {});
+  }, [user, lists, syncCredential]);
 
   // Finish a shop: everything checked off is folded into this list's purchase
   // history and comes off the list; anything left unchecked stays on it for
@@ -718,9 +744,9 @@ export const useLists = (user) => {
   // ---- server sync ----
 
   const pushDirty = useCallback(async () => {
-    if (!user || dirtyIds.current.size === 0 || !isOnline() || !backoffReady(pushBackoff.current)) return;
-    const token = await getAccessToken();
-    if (!token) return;
+    if (dirtyIds.current.size === 0 || !isOnline() || !backoffReady(pushBackoff.current)) return;
+    const credential = await syncCredential();
+    if (!credential) return;
     const current = loadState('lists', []);
     let failed = false;
     for (const id of [...dirtyIds.current]) {
@@ -730,8 +756,10 @@ export const useLists = (user) => {
       // re-create the record server-side after the DELETE lands, and the next
       // pull would bring the list back.
       if (dirtyDeleteIds.current.has(id)) { dirtyIds.current.delete(id); continue; }
+      // A guest's unshared lists stay on the device
+      if (!user && !isSharedList(list)) { dirtyIds.current.delete(id); continue; }
       try {
-        const saved = await pushList(token, list);
+        const saved = await pushList(credential, list);
         dirtyIds.current.delete(id);
         if (saved && saved.members) {
           setLists((prev) => prev.map((l) => (
@@ -742,7 +770,7 @@ export const useLists = (user) => {
     }
     saveState('dirtyListIds', [...dirtyIds.current]);
     if (failed) backoffRecordFailure(pushBackoff.current); else backoffRecordSuccess(pushBackoff.current);
-  }, [user]);
+  }, [user, syncCredential]);
 
   // Flush aisle/category overrides set while offline (or whose push failed).
   // Mirrors pushDirty's shape: only drop a key from the queue once the push
@@ -775,27 +803,27 @@ export const useLists = (user) => {
   // Flush list deletes made offline (or whose push failed) — same shape as
   // pushDirty/pushDirtyOverrides.
   const pushDirtyDeletes = useCallback(async () => {
-    if (!user || dirtyDeleteIds.current.size === 0 || !isOnline() || !backoffReady(deletePushBackoff.current)) return;
-    const token = await getAccessToken();
-    if (!token) return;
+    if (dirtyDeleteIds.current.size === 0 || !isOnline() || !backoffReady(deletePushBackoff.current)) return;
+    const credential = await syncCredential();
+    if (!credential) return;
     let failed = false;
     for (const id of [...dirtyDeleteIds.current]) {
       try {
-        await deleteListRemote(token, id);
+        await deleteListRemote(credential, id);
         dirtyDeleteIds.current.delete(id);
       } catch { failed = true; /* stays dirty; retried next cycle */ }
     }
     saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
     if (failed) backoffRecordFailure(deletePushBackoff.current); else backoffRecordSuccess(deletePushBackoff.current);
-  }, [user]);
+  }, [syncCredential]);
 
   const pullRemote = useCallback(async () => {
-    if (!user || !isOnline()) return;
-    const token = await getAccessToken();
-    if (!token) return;
+    if (!isOnline()) return;
+    const credential = await syncCredential();
+    if (!credential) return;
     let remote;
     try {
-      remote = await fetchLists(token);
+      remote = await fetchLists(credential);
     } catch { return; }
     if (!remote) return; // sync not configured server-side
     const queuedDeletes = [];
@@ -825,34 +853,46 @@ export const useLists = (user) => {
     // Anything local the server has never seen gets pushed on the next cycle
     const remoteIds = new Set(remote.map((r) => r.id));
     loadState('lists', []).forEach((l) => {
-      if (!remoteIds.has(l.id)) dirtyIds.current.add(l.id);
+      if (remoteIds.has(l.id)) return;
+      if (!user && !isSharedList(l)) return; // a guest's own lists aren't the server's business
+      dirtyIds.current.add(l.id);
     });
     saveState('dirtyListIds', [...dirtyIds.current]);
     if (queuedDeletes.length > 0) {
       queuedDeletes.forEach((id) => dirtyDeleteIds.current.add(id));
       saveState('dirtyDeleteIds', [...dirtyDeleteIds.current]);
     }
-  }, [user]);
+  }, [user, syncCredential]);
 
   // Debounced push after any mutation
   useEffect(() => {
-    if (!user) return;
+    if (!syncActive) return;
     clearTimeout(pushTimer.current);
     pushTimer.current = setTimeout(() => { pushDirty(); pushDirtyOverrides(); pushDirtyDeletes(); }, 1500);
     return () => clearTimeout(pushTimer.current);
-  }, [lists, aisleOverrides, user, pushDirty, pushDirtyOverrides, pushDirtyDeletes]);
+  }, [lists, aisleOverrides, syncActive, pushDirty, pushDirtyOverrides, pushDirtyDeletes]);
 
   // When connectivity returns, flush edits queued while offline, then pull
   useEffect(() => {
-    if (!user) return;
+    if (!syncActive) return;
     return onNetworkChange((connected) => {
       if (connected) Promise.all([pushDirty(), pushDirtyOverrides(), pushDirtyDeletes()]).then(pullRemote);
     });
-  }, [user, pushDirty, pushDirtyOverrides, pushDirtyDeletes, pullRemote]);
+  }, [syncActive, pushDirty, pushDirtyOverrides, pushDirtyDeletes, pullRemote]);
 
   // Pull on sign-in and every 15s while the tab is visible
   useEffect(() => {
-    if (!user) return;
+    if (!syncActive) return;
+    // Signing in on a device that shared lists as a guest: hand those lists to
+    // the new account before the first pull, or they'd vanish from this device
+    // (their membership rows are filed under the guest identity).
+    if (user && hasDeviceKey() && !claimedDevice.current) {
+      claimedDevice.current = true;
+      getAccessToken()
+        .then((token) => (token ? claimDeviceLists(token, guestCredential()) : null))
+        .catch(() => {})
+        .finally(() => { pullRemote(); });
+    }
     pullRemote();
     const interval = setInterval(() => {
       if (document.visibilityState === 'visible') pullRemote();
@@ -863,7 +903,7 @@ export const useLists = (user) => {
       clearInterval(interval);
       window.removeEventListener('focus', onFocus);
     };
-  }, [user, pullRemote]);
+  }, [user, syncActive, pullRemote]);
 
   return {
     lists,
@@ -892,5 +932,6 @@ export const useLists = (user) => {
     organizeList,
     categoryOrders,
     recordCategoryOrder,
+    syncCredential,
   };
 };
